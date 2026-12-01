@@ -2311,7 +2311,7 @@ def get_html_content():
         }
 
         .btn.active {
-            background: var(--accent-blue);
+            background: #245bc4;
             border-color: var(--accent-blue);
             color: white;
             box-shadow: 0 4px 12px rgba(59, 130, 246, 0.25);
@@ -2627,7 +2627,7 @@ def get_html_content():
             <div class="controls">
                 <div class="search-wrapper">
                     <span class="search-icon">🔍</span>
-                    <input type="text" id="searchInput" class="search-input" placeholder="Search applications...">
+                    <input type="text" id="searchInput" aria-label="Search applications" class="search-input" placeholder="Search applications...">
                 </div>
                 <div style="display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap;">
                     <div style="display: flex; align-items: center; gap: 0.4rem;">
@@ -2649,7 +2649,7 @@ def get_html_content():
                 </div>
             </div>
 
-            <div class="table-responsive">
+            <div class="table-responsive" tabindex="0" role="region" aria-label="Application updates">
                 <table id="appsTable">
                     <thead>
                         <tr>
@@ -2739,7 +2739,7 @@ def get_html_content():
             <p style="color: var(--text-secondary); margin-bottom: 1.5rem; font-size: 0.9rem;">
                 App Mechanic is free to scan your macOS apps. Upgrade to Pro to unlock AI &amp; CLI tool scanning (Claude Code, Grok, Meta Muse, Vibe, OpenClaw, Homebrew, NPM, uv), one-click app launching, and release ignoring.
             </p>
-            <input type="text" id="licenseKeyInput" placeholder="Enter Gumroad License Key or Promo Code" style="width: 100%; padding: 0.8rem; border-radius: 6px; border: 1px solid var(--card-border); background: var(--card-bg); color: white; margin-bottom: 1rem; box-sizing: border-box;">
+            <input type="text" id="licenseKeyInput" aria-label="Gumroad license key or promo code" placeholder="Enter Gumroad License Key or Promo Code" style="width: 100%; padding: 0.8rem; border-radius: 6px; border: 1px solid var(--card-border); background: var(--card-bg); color: white; margin-bottom: 1rem; box-sizing: border-box;">
             <div style="display: flex; gap: 1rem; justify-content: center;">
                 <button onclick="document.getElementById('unlockModal').style.display='none'" class="btn" style="flex: 1;">Cancel</button>
                 <button onclick="activateLicense()" id="btnActivate" class="btn" style="flex: 1; background: var(--accent-blue); color: white; border-color: var(--accent-blue);">Activate</button>
