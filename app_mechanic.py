@@ -2,6 +2,7 @@
 import os
 import sys
 import json
+import hashlib
 import plistlib
 import re
 import subprocess
@@ -86,15 +87,21 @@ APP_VERSION = "0.6.9"
 HISTORY_FILE = os.path.join(HISTORY_DIR, "history.json")
 LICENSE_FILE = os.path.join(HISTORY_DIR, "license.json")
 
+RETIRED_DEVELOPMENT_KEY_HASH = "14197a5cc2fdd7254604a791eae2e02bd3e23a448230367ce249fe3192b94b12"
+
 def is_pro_unlocked():
-    if os.path.exists(LICENSE_FILE):
-        try:
-            with open(LICENSE_FILE, 'r') as f:
-                data = json.load(f)
-                return data.get("valid", False)
-        except:
-            pass
-    return False
+    try:
+        with open(LICENSE_FILE) as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or data.get("valid") is not True:
+            return False
+        key = data.get("key")
+        if not isinstance(key, str) or not key:
+            return False
+        # Older builds persisted a development override in the same format as purchases.
+        return hashlib.sha256(key.encode()).hexdigest() != RETIRED_DEVELOPMENT_KEY_HASH
+    except (OSError, ValueError):
+        return False
 
 USAGE_FILE = os.path.join(HISTORY_DIR, "usage.json")
 
@@ -3915,17 +3922,6 @@ class DashboardHTTPRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.write(json.dumps({"status": "error", "message": "No key provided"}).encode('utf-8'))
                 return
 
-            # Developer bypass for testing
-            if key == "BETA-TEST-2026":
-                with open(LICENSE_FILE, 'w') as f:
-                    json.dump({"valid": True, "key": key}, f)
-                run_scan()
-                self.send_response(200)
-                self.send_header('Content-type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"status": "success"}).encode('utf-8'))
-                return
-            
             try:
                 # Call Gumroad API
                 import urllib.parse
@@ -3938,7 +3934,8 @@ class DashboardHTTPRequestHandler(BaseHTTPRequestHandler):
                 try:
                     with urllib.request.urlopen(req, timeout=10) as response:
                         res_data = json.loads(response.read().decode('utf-8'))
-                        if res_data.get('success') and not res_data.get('purchase', {}).get('refunded'):
+                        purchase = res_data.get("purchase")
+                        if res_data.get("success") is True and isinstance(purchase, dict) and purchase.get("refunded") is False:
                             # Valid!
                             with open(LICENSE_FILE, 'w') as f:
                                 json.dump({"valid": True, "key": key}, f)
