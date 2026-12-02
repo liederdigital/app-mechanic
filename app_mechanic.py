@@ -87,6 +87,8 @@ APP_VERSION = "0.6.9"
 HISTORY_FILE = os.path.join(HISTORY_DIR, "history.json")
 LICENSE_FILE = os.path.join(HISTORY_DIR, "license.json")
 
+RETIRED_DEVELOPMENT_KEY_HASH = "14197a5cc2fdd7254604a791eae2e02bd3e23a448230367ce249fe3192b94b12"
+
 def is_pro_unlocked():
     try:
         with open(LICENSE_FILE) as f:
@@ -97,7 +99,7 @@ def is_pro_unlocked():
         if not isinstance(key, str) or not key:
             return False
         # Older builds persisted a development override in the same format as purchases.
-        return hashlib.sha256(key.encode()).hexdigest() != "14197a5cc2fdd7254604a791eae2e02bd3e23a448230367ce249fe3192b94b12"
+        return hashlib.sha256(key.encode()).hexdigest() != RETIRED_DEVELOPMENT_KEY_HASH
     except (OSError, ValueError):
         return False
 
@@ -3946,7 +3948,8 @@ class DashboardHTTPRequestHandler(BaseHTTPRequestHandler):
                 try:
                     with urllib.request.urlopen(req, timeout=10) as response:
                         res_data = json.loads(response.read().decode('utf-8'))
-                        if res_data.get('success') and not res_data.get('purchase', {}).get('refunded'):
+                        purchase = res_data.get("purchase")
+                        if res_data.get("success") is True and isinstance(purchase, dict) and purchase.get("refunded") is False:
                             # Valid!
                             with open(LICENSE_FILE, 'w') as f:
                                 json.dump({"valid": True, "key": key}, f)
