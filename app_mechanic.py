@@ -204,6 +204,11 @@ def get_mas_installed():
         print(f"Warning: Failed checking mas list: {e}")
     return {}
 
+def drive_rollout_unverified(name, bundle_id, installed, catalog):
+    return (name.lower() == "google drive" or bundle_id == "com.google.drivefs") and (
+        bool(installed and catalog) and catalog > installed and catalog[0] - installed[0] <= 1
+    )
+
 def parse_version(v):
     if not v:
         return []
@@ -1731,9 +1736,9 @@ def _run_scan_impl():
                     # Google Drive (`com.google.drivefs`): Homebrew Cask (`google-drive`) tracks Google's 5% staged
                     # rollout DMG (`dl.google.com/drive-file-stream/5-percent/GoogleDrive.dmg`), while GoogleUpdater's
                     # `Stable` cohort rolls out major/minor updates in phased rings (e.g. 133.0.2 vs 134.0.1).
-                    elif (name_clean.lower() == 'google drive' or bundle_id == 'com.google.drivefs') and (p_late[0] - p_inst[0]) <= 1:
-                        latest_ver = installed_ver
-                        status = "up_to_date"
+                    elif drive_rollout_unverified(name_clean, bundle_id, p_inst_padded, p_late_padded):
+                        source_label += " (staged rollout; device eligibility unverified)"
+                        status = "unchecked"
                     else:
                         status = "outdated"
                         if is_marked_false_alarm(display_name, installed_ver) or is_marked_false_alarm(name_clean, installed_ver):
