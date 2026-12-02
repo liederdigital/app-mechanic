@@ -1566,6 +1566,7 @@ def _run_scan_impl():
                 "install_method": install_method,
                 "homepage": f"macappstore://apps.apple.com/app/id{mas_info['id']}",
                 "mas_id": mas_info['id'],
+                "bundle_id": bundle_id,
                 "type": "gui"
             })
             continue
@@ -1587,6 +1588,7 @@ def _run_scan_impl():
                 "install_method": install_method,
                 "homepage": mas_homepage,
                 "mas_id": mas_app_id,
+                "bundle_id": bundle_id,
                 "type": "gui"
             })
             continue
@@ -1624,6 +1626,7 @@ def _run_scan_impl():
                 "install_method": install_method,
                 "homepage": "https://github.com/NousResearch/hermes-agent",
                 "mas_id": mas_installed.get(name_clean.lower()),
+                "bundle_id": bundle_id,
                 "type": "gui"
             })
             continue
@@ -1647,6 +1650,7 @@ def _run_scan_impl():
                     "install_method": install_method,
                     "homepage": homepage,
                     "mas_id": mas_installed.get(name_clean.lower()),
+                    "bundle_id": bundle_id,
                     "type": "gui"
                 })
                 continue
@@ -1757,6 +1761,7 @@ def _run_scan_impl():
                 "install_method": install_method,
                 "homepage": homepage,
                 "mas_id": mas_installed.get(name_clean.lower()),
+                "bundle_id": bundle_id,
                 "type": "gui"
             })
         elif bundle_id == "com.mothsoftware.mailarchiverx" or name_clean.lower() == "mail archiver x":
@@ -1784,6 +1789,7 @@ def _run_scan_impl():
                 "install_method": install_method,
                 "homepage": "https://www.mothsoftware.com",
                 "mas_id": mas_installed.get(name_clean.lower()),
+                "bundle_id": bundle_id,
                 "type": "gui"
             })
         elif bundle_id == "com.liederdigital.appmechanic" or name_clean.lower() == "app mechanic":
@@ -1811,6 +1817,7 @@ def _run_scan_impl():
                 "install_method": install_method,
                 "homepage": "https://github.com/liederdigital/app-mechanic/releases/latest",
                 "mas_id": None,
+                "bundle_id": bundle_id,
                 "type": "gui"
             })
         else:
@@ -1874,6 +1881,7 @@ def _run_scan_impl():
                 "install_method": install_method,
                 "homepage": homepage,
                 "mas_id": mas_installed.get(name_clean.lower()),
+                "bundle_id": bundle_id,
                 "type": "gui"
             })
             
@@ -1913,7 +1921,8 @@ def _run_scan_impl():
     ignored = sum(1 for x in report_data if x["status"] == "ignored")
     up_to_date = sum(x["status"] in {"up_to_date", "false_alarm"} for x in report_data)
     healthy = up_to_date + ignored
-    pct = round((healthy / total) * 100, 1) if total > 0 else 0
+    verified_total = healthy + outdated
+    pct = round((healthy / verified_total) * 100, 1) if verified_total > 0 else 0
     
     save_history({
         "timestamp": last_scan_time,
@@ -1946,7 +1955,8 @@ def get_html_content():
     ignored = sum(1 for x in cached_scan_data if x["status"] == "ignored")
     up_to_date = sum(x["status"] in {"up_to_date", "false_alarm"} for x in cached_scan_data)
     healthy = up_to_date + ignored
-    pct = round((healthy / total) * 100, 1) if total > 0 else 0
+    verified_total = healthy + outdated
+    pct = round((healthy / verified_total) * 100, 1) if verified_total > 0 else 0
     stroke_offset = 226 - (226 * pct / 100)
     mac_os_version = platform.mac_ver()[0]
     mac_os_update_badge = get_macos_update_available()
@@ -2292,6 +2302,7 @@ def get_html_content():
         .filter-buttons {
             display: flex;
             gap: 0.5rem;
+            flex-wrap: wrap;
         }
 
         .btn {
@@ -2329,11 +2340,18 @@ def get_html_content():
             border-collapse: collapse;
             text-align: left;
             font-size: 0.9rem;
+            table-layout: fixed;
+        }
+
+        @media (max-width: 900px) {
+            table {
+                min-width: 780px;
+            }
         }
 
         th {
             background: rgba(15, 23, 42, 0.4);
-            padding: 0.75rem 0.75rem;
+            padding: 0.7rem 0.6rem;
             color: var(--text-secondary);
             font-weight: 600;
             border-bottom: 1px solid var(--card-border);
@@ -2344,7 +2362,7 @@ def get_html_content():
         }
 
         td {
-            padding: 0.75rem 0.75rem;
+            padding: 0.7rem 0.6rem;
             border-bottom: 1px solid rgba(255, 255, 255, 0.03);
             vertical-align: middle;
         }
@@ -2366,19 +2384,71 @@ def get_html_content():
             color: var(--text-primary);
             display: flex;
             align-items: center;
-            gap: 0.75rem;
+            gap: 0.55rem;
+            min-width: 0;
+        }
+
+        .app-name-text {
+            min-width: 0;
+            overflow-wrap: anywhere;
+            word-break: break-word;
+            line-height: 1.35;
+        }
+
+        .active-browser-tag {
+            display: inline-flex;
+            align-items: center;
+            margin-left: 0.35rem;
+            padding: 0.1rem 0.45rem;
+            border-radius: 999px;
+            font-size: 0.66rem;
+            font-weight: 600;
+            letter-spacing: 0.02em;
+            color: #93c5fd;
+            background: rgba(59, 130, 246, 0.16);
+            border: 1px solid rgba(59, 130, 246, 0.35);
+            vertical-align: middle;
+            white-space: nowrap;
+        }
+
+        .version-cell {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: baseline;
+            gap: 0.15rem 0.35rem;
+            font-family: monospace;
+            font-size: 0.82rem;
+            line-height: 1.35;
+            color: var(--text-secondary);
+            min-width: 0;
+        }
+
+        .version-token {
+            max-width: 100%;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+
+        .version-latest-wrap {
+            display: inline-flex;
+            align-items: baseline;
+            gap: 0.35rem;
+            max-width: 100%;
+            min-width: 0;
         }
 
         .status-badge {
             display: inline-flex;
             align-items: center;
-            gap: 0.4rem;
-            padding: 0.35rem 0.75rem;
+            gap: 0.35rem;
+            padding: 0.3rem 0.65rem;
             border-radius: 20px;
-            font-size: 0.75rem;
+            font-size: 0.74rem;
             font-weight: 600;
             letter-spacing: 0.02em;
             white-space: nowrap;
+            max-width: 100%;
         }
 
         .status-up_to_date {
@@ -2391,10 +2461,18 @@ def get_html_content():
             color: #eab308;
         }
 
+        .status-unchecked {
+            background: rgba(148, 163, 184, 0.14);
+            color: #cbd5e1;
+            border: 1px solid rgba(148, 163, 184, 0.28);
+        }
+
         .status-false_alarm {
             background: var(--accent-green-glow);
             color: var(--accent-green);
             border: 1px dashed rgba(16, 185, 129, 0.45);
+            white-space: normal;
+            line-height: 1.25;
         }
 
         .status-outdated {
@@ -2407,7 +2485,7 @@ def get_html_content():
             background: rgba(255, 255, 255, 0.05);
             padding: 0.25rem 0.5rem;
             border-radius: 6px;
-            font-size: 0.75rem;
+            font-size: 0.74rem;
             color: var(--text-secondary);
             font-family: monospace;
             white-space: nowrap;
@@ -2417,15 +2495,15 @@ def get_html_content():
             background: rgba(255, 255, 255, 0.05);
             border: 1px solid var(--card-border);
             color: var(--text-primary);
-            padding: 0.35rem 0.75rem;
+            padding: 0.3rem 0.6rem;
             border-radius: 8px;
-            font-size: 0.75rem;
+            font-size: 0.74rem;
             font-weight: 600;
             cursor: pointer;
             text-decoration: none;
             display: inline-flex;
             align-items: center;
-            gap: 0.4rem;
+            gap: 0.35rem;
             white-space: nowrap;
             transition: all 0.2s;
         }
@@ -2437,9 +2515,9 @@ def get_html_content():
 
         .action-cell {
             display: flex;
-            gap: 0.5rem;
+            gap: 0.4rem;
             align-items: center;
-            white-space: nowrap;
+            min-width: 0;
         }
 
         .custom-tooltip-wrapper {
@@ -2644,6 +2722,7 @@ def get_html_content():
                         <button class="btn active" id="btnAll" onclick="filterApps('all')">All Apps</button>
                         <button class="btn" id="btnOutdated" onclick="filterApps('outdated')">Outdated</button>
                         <button class="btn" id="btnUpToDate" onclick="filterApps('up_to_date')">Up to Date</button>
+                        <button class="btn" id="btnUnchecked" onclick="filterApps('unchecked')" style="display: none;">Not Verified</button>
                         <button class="btn" id="btnIgnored" onclick="filterApps('ignored')">Ignored</button>
                         <button class="btn" id="btnFalseAlarm" onclick="filterApps('false_alarm')">False Alarms</button>
                     </div>
@@ -2652,6 +2731,13 @@ def get_html_content():
 
             <div class="table-responsive" tabindex="0" role="region" aria-label="Application updates">
                 <table id="appsTable">
+                    <colgroup>
+                        <col style="width: 23%;">
+                        <col style="width: 14%;">
+                        <col style="width: 22%;">
+                        <col style="width: 14%;">
+                        <col style="width: 27%;">
+                    </colgroup>
                     <thead>
                         <tr>
                             <th style="cursor: pointer; user-select: none;" onclick="toggleHeaderSort('name')" title="Click to sort by Application Name">Application <span id="sortIcon-name" style="opacity: 0.45;">↕</span></th>
@@ -2729,6 +2815,32 @@ def get_html_content():
                 <div style="display: flex; gap: 0.6rem;">
                     <button onclick="document.getElementById('selfUpdateModal').style.display='none'" class="btn" style="flex: 1; background: rgba(255,255,255,0.08); color: white;">Close</button>
                 </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Active Browser Update Guide Modal -->
+    <div id="browserUpdateModal" onclick="if (event.target === this) this.style.display='none'" style="display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.82); z-index: 1000; align-items: center; justify-content: center; backdrop-filter: blur(6px);">
+        <div style="background: var(--bg-color); border: 1px solid rgba(59, 130, 246, 0.4); padding: 2rem; border-radius: 16px; width: 520px; max-width: 92%; text-align: left; box-shadow: 0 20px 50px rgba(0,0,0,0.6);">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; margin-bottom: 0.75rem;">
+                <div style="display: flex; align-items: center; gap: 0.6rem; min-width: 0;">
+                    <span style="font-size: 1.4rem;">🌐</span>
+                    <h2 id="browserModalTitle" style="margin: 0; color: var(--text-primary); font-size: 1.28rem;">How to Update Your Browser</h2>
+                </div>
+                <span id="browserModalVersionPill" style="display: none; background: rgba(244, 63, 94, 0.16); border: 1px solid rgba(244, 63, 94, 0.35); color: #fda4af; padding: 0.25rem 0.65rem; border-radius: 999px; font-family: monospace; font-size: 0.78rem; font-weight: 600; white-space: nowrap;"></span>
+            </div>
+            <p id="browserModalIntro" style="color: var(--text-secondary); margin-bottom: 1rem; font-size: 0.9rem; line-height: 1.5;"></p>
+
+            <div id="browserModalUrlBox" style="display: none; background: rgba(15, 23, 42, 0.9); border: 1px solid rgba(59, 130, 246, 0.35); border-radius: 12px; padding: 0.85rem 1rem; margin-bottom: 1rem; align-items: center; justify-content: space-between; gap: 0.75rem;">
+                <code id="browserModalUrlText" style="color: #93c5fd; font-size: 0.92rem; font-weight: 600; overflow-wrap: anywhere;"></code>
+                <button id="browserModalCopyBtn" onclick="copyBrowserUpdateUrl(this)" class="btn" style="background: #245bc4; border-color: var(--accent-blue); color: white; font-weight: 600; padding: 0.45rem 0.9rem; white-space: nowrap;">📋 Copy URL</button>
+            </div>
+
+            <div id="browserModalSteps" style="background: rgba(15, 23, 42, 0.85); border: 1px solid var(--card-border); border-radius: 12px; padding: 1.05rem 1.15rem; margin-bottom: 1.15rem; display: flex; flex-direction: column; gap: 0.8rem; font-size: 0.88rem; line-height: 1.5; color: #e2e8f0;"></div>
+
+            <div style="display: flex; flex-direction: column; gap: 0.6rem;">
+                <button id="browserModalSafariBtn" onclick="openMacSoftwareUpdate(this)" class="btn" style="display: none; background: #245bc4; border-color: var(--accent-blue); color: white; font-weight: 600;">⚙️ Open macOS Software Update</button>
+                <button onclick="document.getElementById('browserUpdateModal').style.display='none'" class="btn" style="background: rgba(255,255,255,0.08); color: white;">Close</button>
             </div>
         </div>
     </div>
@@ -2826,9 +2938,146 @@ def get_html_content():
         const STATUS_SORT_ORDER = {
             'outdated': 1,
             'ignored': 2,
-            'false_alarm': 3,
-            'up_to_date': 4
+            'unchecked': 3,
+            'false_alarm': 4,
+            'up_to_date': 5
         };
+
+        const BROWSER_PROFILES = {
+            chrome: {
+                id: 'chrome',
+                name: 'Google Chrome',
+                bundleIds: ['com.google.chrome', 'com.google.chrome.beta', 'com.google.chrome.dev', 'com.google.chrome.canary'],
+                names: ['google chrome', 'google chrome beta', 'google chrome dev', 'google chrome canary'],
+                updateUrl: 'chrome://settings/help',
+                menuPath: 'Chrome → About Google Chrome'
+            },
+            brave: {
+                id: 'brave',
+                name: 'Brave Browser',
+                bundleIds: ['com.brave.browser', 'com.brave.browser.beta', 'com.brave.browser.nightly'],
+                names: ['brave browser', 'brave browser beta', 'brave browser nightly'],
+                updateUrl: 'brave://settings/help',
+                menuPath: 'Brave → About Brave'
+            },
+            edge: {
+                id: 'edge',
+                name: 'Microsoft Edge',
+                bundleIds: ['com.microsoft.edgemac', 'com.microsoft.edgemac.beta', 'com.microsoft.edgemac.dev', 'com.microsoft.edgemac.canary'],
+                names: ['microsoft edge', 'microsoft edge beta', 'microsoft edge dev', 'microsoft edge canary'],
+                updateUrl: 'edge://settings/help',
+                menuPath: 'Microsoft Edge → About Microsoft Edge'
+            },
+            vivaldi: {
+                id: 'vivaldi',
+                name: 'Vivaldi',
+                bundleIds: ['com.vivaldi.vivaldi'],
+                names: ['vivaldi'],
+                updateUrl: 'vivaldi://about',
+                menuPath: 'Vivaldi → Check for Updates…'
+            },
+            opera: {
+                id: 'opera',
+                name: 'Opera',
+                bundleIds: ['com.operasoftware.opera', 'com.operasoftware.operagx'],
+                names: ['opera', 'opera gx'],
+                updateUrl: 'opera://update',
+                menuPath: 'Opera → Update & Recovery…'
+            },
+            arc: {
+                id: 'arc',
+                name: 'Arc',
+                bundleIds: ['company.thebrowser.browser'],
+                names: ['arc'],
+                updateUrl: null,
+                menuPath: 'Arc → Check for Updates…'
+            },
+            dia: {
+                id: 'dia',
+                name: 'Dia',
+                bundleIds: ['company.thebrowser.dia'],
+                names: ['dia'],
+                updateUrl: null,
+                menuPath: 'Dia → Check for Updates…'
+            },
+            firefox: {
+                id: 'firefox',
+                name: 'Firefox',
+                bundleIds: ['org.mozilla.firefox', 'org.mozilla.firefoxdeveloperedition', 'org.mozilla.nightly'],
+                names: ['firefox', 'firefox developer edition', 'firefox nightly'],
+                updateUrl: null,
+                menuPath: 'Firefox → About Firefox'
+            },
+            zen: {
+                id: 'zen',
+                name: 'Zen Browser',
+                bundleIds: ['app.zen-browser.zen', 'io.github.zen_browser.zen'],
+                names: ['zen', 'zen browser'],
+                updateUrl: null,
+                menuPath: 'Zen → About Zen'
+            },
+            safari: {
+                id: 'safari',
+                name: 'Safari',
+                bundleIds: ['com.apple.safari'],
+                names: ['safari'],
+                updateUrl: null,
+                isSafari: true,
+                menuPath: 'System Settings → General → Software Update'
+            }
+        };
+
+        function detectActiveBrowserSync() {
+            const ua = navigator.userAgent || '';
+            const brands = (navigator.userAgentData && Array.isArray(navigator.userAgentData.brands))
+                ? navigator.userAgentData.brands.map(b => (b.brand || '').toLowerCase())
+                : [];
+            const hasBrand = (needle) => brands.some(b => b.includes(needle));
+
+            try {
+                const arcPalette = getComputedStyle(document.documentElement).getPropertyValue('--arc-palette-title');
+                if (arcPalette && arcPalette.trim()) return BROWSER_PROFILES.arc;
+            } catch (e) {}
+
+            if (ua.includes('Edg/') || hasBrand('microsoft edge')) return BROWSER_PROFILES.edge;
+            if (ua.includes('OPR/') || hasBrand('opera')) return BROWSER_PROFILES.opera;
+            if (ua.includes('Vivaldi/') || hasBrand('vivaldi')) return BROWSER_PROFILES.vivaldi;
+            if (hasBrand('brave')) return BROWSER_PROFILES.brave;
+            if (ua.includes('Zen/')) return BROWSER_PROFILES.zen;
+            if (ua.includes('Firefox/')) return BROWSER_PROFILES.firefox;
+            if (ua.includes('Dia/')) return BROWSER_PROFILES.dia;
+            if (hasBrand('google chrome') || (ua.includes('Chrome/') && !ua.includes('Chromium/'))) return BROWSER_PROFILES.chrome;
+            if (ua.includes('Safari/') && !ua.includes('Chrome/') && !ua.includes('Chromium/')) return BROWSER_PROFILES.safari;
+            return null;
+        }
+
+        let activeBrowserProfile = detectActiveBrowserSync();
+        if (navigator.brave && typeof navigator.brave.isBrave === 'function') {
+            navigator.brave.isBrave().then(isBrave => {
+                if (isBrave && (!activeBrowserProfile || activeBrowserProfile.id !== 'brave')) {
+                    activeBrowserProfile = BROWSER_PROFILES.brave;
+                    if (scanData && scanData.length > 0) updateUI(scanData, lastScanTimeStr);
+                }
+            }).catch(() => {});
+        }
+
+        function matchActiveBrowser(row) {
+            if (!activeBrowserProfile || !row || row.type === 'cli') return null;
+            const bid = (row.bundle_id || '').toLowerCase();
+            const rname = (row.name || '').toLowerCase();
+            const lname = (row.launch_name || '').toLowerCase();
+            if (bid && activeBrowserProfile.bundleIds.includes(bid)) return activeBrowserProfile;
+            if (activeBrowserProfile.names.includes(rname) || activeBrowserProfile.names.includes(lname)) return activeBrowserProfile;
+            return null;
+        }
+
+        function escapeHtmlAttr(str) {
+            return String(str || '')
+                .replace(/&/g, '&amp;')
+                .replace(/"/g, '&quot;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;');
+        }
 
         function changeSortMode(mode) {
             currentSort = mode;
@@ -2904,10 +3153,12 @@ def get_html_content():
             const total = data.length;
             const outdated = data.filter(x => x.status === 'outdated').length;
             const ignored = data.filter(x => x.status === 'ignored').length;
+            const unchecked = data.filter(x => x.status === 'unchecked').length;
             const falseAlarms = data.filter(x => x.status === 'false_alarm').length;
             const upToDate = data.filter(x => x.status === 'up_to_date' || x.status === 'false_alarm').length;
             const healthy = upToDate + ignored;
-            const pct = total > 0 ? Math.round((healthy / total) * 1000) / 10 : 0;
+            const verifiedTotal = healthy + outdated;
+            const pct = verifiedTotal > 0 ? Math.round((healthy / verifiedTotal) * 1000) / 10 : 0;
 
             // Update stats labels
             document.getElementById('lblOverallPct').textContent = pct + '%';
@@ -2921,6 +3172,15 @@ def get_html_content():
             document.getElementById('btnAll').textContent = `All Apps (${total})`;
             document.getElementById('btnOutdated').textContent = `Outdated (${outdated})`;
             document.getElementById('btnUpToDate').textContent = `Up to Date (${upToDate})`;
+            const btnUnchecked = document.getElementById('btnUnchecked');
+            if (btnUnchecked) {
+                btnUnchecked.textContent = `Not Verified (${unchecked})`;
+                btnUnchecked.style.display = unchecked > 0 ? '' : 'none';
+                if (unchecked === 0 && currentFilter === 'unchecked') {
+                    filterApps('all');
+                    return;
+                }
+            }
             const btnIgnored = document.getElementById('btnIgnored');
             if (btnIgnored) btnIgnored.textContent = `Ignored (${ignored})`;
             const btnFalseAlarm = document.getElementById('btnFalseAlarm');
@@ -2987,16 +3247,19 @@ def get_html_content():
                 const escCmd = (row.update_cmd || '').replace(/'/g, "\\'");
 
                 let actionsHtml = `<div class="action-cell" style="justify-content: space-between; width: 100%;">`;
-                actionsHtml += `<div style="display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap;">`;
+                actionsHtml += `<div style="display: flex; gap: 0.35rem; align-items: center; flex-wrap: wrap; min-width: 0; flex: 1;">`;
                 const isSelfRow = (row.name || '').toLowerCase() === 'app mechanic';
+                const matchedBrowser = matchActiveBrowser(row);
                 if (isSelfRow) {
                     actionsHtml += `<button class="action-btn" style="border-color: rgba(59, 130, 246, 0.45); color: #93c5fd;" onclick="openSelfUpdateModal()">ℹ️ How to Update</button>`;
+                } else if (matchedBrowser) {
+                    actionsHtml += `<button class="action-btn" style="border-color: rgba(59, 130, 246, 0.45); color: #93c5fd;" title="App Mechanic is open in this browser — view update steps" onclick="openBrowserUpdateModal('${matchedBrowser.id}', '${escName}', '${escInst}', '${escLate}', '${row.status}')">🔄 How to Update</button>`;
                 }
                 if (isProUnlocked) {
-                    if (row.type !== 'cli' && !isSelfRow) {
+                    if (row.type !== 'cli' && !isSelfRow && !matchedBrowser) {
                         let masIdArg = (row.status === 'outdated' && row.mas_id) ? `'${row.mas_id}'` : `null`;
                         actionsHtml += `<button class="action-btn" onclick="launchApp('${escLaunch}', ${masIdArg})">🚀 Launch</button>`;
-                    } else if (row.status === 'outdated' && !isSelfRow) {
+                    } else if (row.type === 'cli' && row.status === 'outdated' && !isSelfRow) {
                         let cmdArg = row.update_cmd ? `'${escCmd}'` : `''`;
                         actionsHtml += `<button class="action-btn" style="border-color: var(--accent-blue); color: var(--accent-blue);" onclick="updateCliApp('${escName}', '${escMeth}', ${cmdArg})">⬆️ Update</button>`;
                     }
@@ -3013,8 +3276,8 @@ def get_html_content():
                     actionsHtml += `<button class="action-btn" onclick="document.getElementById('unlockModal').style.display='flex'">🔒 Unlock Pro</button>`;
                 }
                 actionsHtml += `</div>`;
-                actionsHtml += `<div class="custom-tooltip-wrapper" style="margin-left: auto;">
-                    <button class="action-btn" style="padding: 0.3rem 0.5rem; border-color: rgba(244, 63, 94, 0.35); color: #fda4af; background: rgba(244, 63, 94, 0.08);" onclick="openUpdateErrorModal('${escName}', '${escInst}', '${escLate}', '${escSrc}', '${escMeth}', '${escCmd}')">⚠️</button>
+                actionsHtml += `<div class="custom-tooltip-wrapper" style="flex-shrink: 0;">
+                    <button class="action-btn" style="padding: 0.3rem 0.45rem; border-color: rgba(244, 63, 94, 0.35); color: #fda4af; background: rgba(244, 63, 94, 0.08);" onclick="openUpdateErrorModal('${escName}', '${escInst}', '${escLate}', '${escSrc}', '${escMeth}', '${escCmd}')">⚠️</button>
                     <span class="tooltip-popup">Report / Log Update Error</span>
                 </div>`;
                 actionsHtml += `</div>`;
@@ -3023,13 +3286,16 @@ def get_html_content():
                 if (row.homepage) {
                     appNameHtml = `<a href="${row.homepage}" target="_blank" style="color: inherit; text-decoration: none; border-bottom: 1px dotted rgba(255,255,255,0.4);">${row.name}</a>`;
                 }
-
-                let versionsHtml = `<span style="font-family: monospace; font-size: 0.85rem; color: var(--text-secondary);">${row.installed} <span style="opacity: 0.5;">➔</span> `;
-                if (row.status === 'outdated') {
-                    versionsHtml += `<span style="color: var(--accent-red); font-weight: bold;">${row.latest}</span></span>`;
-                } else {
-                    versionsHtml += `<span>${row.latest}</span></span>`;
+                if (matchedBrowser) {
+                    appNameHtml += `<span class="active-browser-tag" title="App Mechanic is currently running in this browser">This Browser</span>`;
                 }
+
+                const versionTitle = escapeHtmlAttr(`${row.installed || ''} → ${row.latest || ''}`);
+                const latestClassStyle = row.status === 'outdated' ? 'color: var(--accent-red); font-weight: bold;' : '';
+                const versionsHtml = `<div class="version-cell" title="${versionTitle}">
+                    <span class="version-token">${row.installed}</span>
+                    <span class="version-latest-wrap"><span style="opacity: 0.5; flex-shrink: 0;">➔</span><span class="version-token" style="${latestClassStyle}">${row.latest}</span></span>
+                </div>`;
 
                 let installBg = 'rgba(16, 185, 129, 0.1)';
                 let installColor = 'var(--accent-green)';
@@ -3067,8 +3333,8 @@ def get_html_content():
                 tr.innerHTML = `
                     <td>
                         <div class="app-name-cell">
-                            <span>${statusEmoji}</span>
-                            ${appNameHtml}
+                            <span style="flex-shrink: 0;">${statusEmoji}</span>
+                            <span class="app-name-text">${appNameHtml}</span>
                         </div>
                     </td>
                     <td>
@@ -3079,8 +3345,8 @@ def get_html_content():
                     <td>${versionsHtml}</td>
                     <td>
                         <div class="custom-tooltip-wrapper">
-                            <span class="source-tag" style="background: ${installBg}; color: ${installColor}; border: 1px solid ${installBorder}; width: 110px; text-align: center; display: inline-block; box-sizing: border-box;">${row.install_method}</span>
-                            <span class="tooltip-icon" onclick="alert('Update Source: ' + '${row.source}')">?</span>
+                            <span class="source-tag" style="background: ${installBg}; color: ${installColor}; border: 1px solid ${installBorder}; min-width: 96px; max-width: 112px; text-align: center; display: inline-block; box-sizing: border-box;">${row.install_method}</span>
+                            <span class="tooltip-icon" onclick="alert('Update Source: ' + '${escSrc}')">?</span>
                             <span class="tooltip-popup">${row.source}</span>
                         </div>
                     </td>
@@ -3399,6 +3665,7 @@ def get_html_content():
             if (filterType === 'all') document.getElementById('btnAll').classList.add('active');
             if (filterType === 'outdated') document.getElementById('btnOutdated').classList.add('active');
             if (filterType === 'up_to_date') document.getElementById('btnUpToDate').classList.add('active');
+            if (filterType === 'unchecked' && document.getElementById('btnUnchecked')) document.getElementById('btnUnchecked').classList.add('active');
             if (filterType === 'ignored') document.getElementById('btnIgnored').classList.add('active');
             if (filterType === 'false_alarm' && document.getElementById('btnFalseAlarm')) document.getElementById('btnFalseAlarm').classList.add('active');
 
@@ -3422,12 +3689,130 @@ def get_html_content():
                     row.style.display = 'none';
                 }
             });
+
+            const tableWrap = document.querySelector('.table-responsive');
+            if (tableWrap) tableWrap.scrollLeft = 0;
         }
 
         function openSelfUpdateModal() {
             const modal = document.getElementById('selfUpdateModal');
             if (modal) modal.style.display = 'flex';
         }
+
+        let currentBrowserUpdateUrl = '';
+
+        function openBrowserUpdateModal(profileId, appName, installedVer, latestVer, status) {
+            const profile = BROWSER_PROFILES[profileId] || activeBrowserProfile;
+            if (!profile) return;
+
+            const displayName = appName || profile.name;
+            const titleEl = document.getElementById('browserModalTitle');
+            const pillEl = document.getElementById('browserModalVersionPill');
+            const introEl = document.getElementById('browserModalIntro');
+            const urlBox = document.getElementById('browserModalUrlBox');
+            const urlText = document.getElementById('browserModalUrlText');
+            const copyBtn = document.getElementById('browserModalCopyBtn');
+            const stepsEl = document.getElementById('browserModalSteps');
+            const safariBtn = document.getElementById('browserModalSafariBtn');
+
+            titleEl.textContent = `How to Update ${displayName}`;
+            if (status === 'outdated' && installedVer && latestVer) {
+                pillEl.textContent = `${installedVer} ➔ ${latestVer}`;
+                pillEl.style.display = 'inline-block';
+                introEl.innerHTML = `App Mechanic is currently open inside <strong style="color: var(--text-primary);">${escapeHtmlAttr(displayName)}</strong>, so clicking Launch wouldn't trigger an update. Here's the quickest way to update it:`;
+            } else {
+                pillEl.style.display = 'none';
+                introEl.innerHTML = `App Mechanic is currently open inside <strong style="color: var(--text-primary);">${escapeHtmlAttr(displayName)}</strong>. You can check for updates anytime using the steps below:`;
+            }
+
+            currentBrowserUpdateUrl = profile.updateUrl || '';
+            if (profile.updateUrl) {
+                urlText.textContent = profile.updateUrl;
+                copyBtn.textContent = '📋 Copy URL';
+                urlBox.style.display = 'flex';
+            } else {
+                urlBox.style.display = 'none';
+            }
+
+            safariBtn.style.display = profile.isSafari ? 'block' : 'none';
+
+            const steps = [];
+            if (profile.isSafari) {
+                steps.push(`Click <strong>⚙️ Open macOS Software Update</strong> below (or open <strong>${escapeHtmlAttr(profile.menuPath)}</strong>).`);
+                steps.push(`Install any available Safari or macOS update listed there.`);
+                steps.push(`If Safari restarts, reopen App Mechanic anytime from the <strong>Menu Bar icon</strong>.`);
+            } else if (profile.updateUrl) {
+                steps.push(`Click <strong>📋 Copy URL</strong> above, open a new tab (<code>⌘T</code>), paste <code>${escapeHtmlAttr(profile.updateUrl)}</code> into the address bar, and press <strong>Return</strong> — or choose <strong>${escapeHtmlAttr(profile.menuPath)}</strong> in the macOS menu bar.`);
+                steps.push(`${escapeHtmlAttr(displayName)} will automatically check for and download any available update.`);
+                steps.push(`Click <strong>Relaunch</strong> when prompted. <em>This closes the App Mechanic tab — reopen it anytime from the Menu Bar icon.</em>`);
+            } else {
+                steps.push(`In the macOS menu bar at the top of your screen, choose <strong>${escapeHtmlAttr(profile.menuPath)}</strong>.`);
+                steps.push(`${escapeHtmlAttr(displayName)} will check for and download any available update.`);
+                steps.push(`Restart ${escapeHtmlAttr(displayName)} when prompted. <em>Reopen App Mechanic anytime from the Menu Bar icon.</em>`);
+            }
+
+            stepsEl.innerHTML = steps.map((html, idx) => `
+                <div style="display: flex; gap: 0.75rem; align-items: flex-start;">
+                    <span style="background: rgba(59, 130, 246, 0.2); color: #93c5fd; font-weight: 700; min-width: 24px; height: 24px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-size: 0.78rem; margin-top: 0.1rem;">${idx + 1}</span>
+                    <div>${html}</div>
+                </div>
+            `).join('');
+
+            document.getElementById('browserUpdateModal').style.display = 'flex';
+        }
+
+        function copyBrowserUpdateUrl(btn) {
+            if (!currentBrowserUpdateUrl) return;
+            const markCopied = () => {
+                btn.textContent = '✓ Copied!';
+                setTimeout(() => { btn.textContent = '📋 Copy URL'; }, 2000);
+            };
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(currentBrowserUpdateUrl).then(markCopied).catch(() => {
+                    fallbackCopyText(currentBrowserUpdateUrl, markCopied);
+                });
+            } else {
+                fallbackCopyText(currentBrowserUpdateUrl, markCopied);
+            }
+        }
+
+        function fallbackCopyText(text, onSuccess) {
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            try {
+                document.execCommand('copy');
+                if (onSuccess) onSuccess();
+            } catch (e) {
+                prompt('Copy this URL into a new tab:', text);
+            }
+            document.body.removeChild(ta);
+        }
+
+        function openMacSoftwareUpdate(btn) {
+            if (btn) btn.disabled = true;
+            fetch('/api/open_software_update')
+                .then(res => res.json())
+                .then(res => {
+                    if (res.status !== 'success') {
+                        alert('Could not open System Settings: ' + (res.message || 'Unknown error'));
+                    }
+                })
+                .catch(() => alert('Could not communicate with App Mechanic server.'))
+                .finally(() => { if (btn) btn.disabled = false; });
+        }
+
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') {
+                ['browserUpdateModal', 'selfUpdateModal', 'unlockModal', 'falseAlarmModal', 'updateErrorModal'].forEach(id => {
+                    const el = document.getElementById(id);
+                    if (el && el.style.display === 'flex') el.style.display = 'none';
+                });
+            }
+        });
 
         function quitServer() {
             if (confirm("Are you sure you want to quit the App Mechanic server?")) {
@@ -3663,6 +4048,18 @@ class DashboardHTTPRequestHandler(BaseHTTPRequestHandler):
                 self.send_header('Content-type', 'application/json')
                 self.end_headers()
                 self.wfile.write(json.dumps({"status": "error", "message": "Missing app parameter"}).encode('utf-8'))
+        elif self.path == '/api/open_software_update':
+            try:
+                subprocess.Popen(["open", "x-apple.systempreferences:com.apple.Software-Update-Settings.extension"])
+                self.send_response(200)
+                self.send_header('Content-type', 'application/json')
+                self.end_headers()
+                self.wfile.write(json.dumps({"status": "success"}).encode('utf-8'))
+            except Exception as e:
+                self.send_response(500)
+                self.send_header('Content-type', 'application/json')
+                self.end_headers()
+                self.wfile.write(json.dumps({"status": "error", "message": str(e)}).encode('utf-8'))
         elif self.path.startswith('/api/update_cli'):
             if not is_pro_unlocked():
                 self.send_response(403)
@@ -3943,7 +4340,7 @@ class DashboardHTTPRequestHandler(BaseHTTPRequestHandler):
                 req = urllib.request.Request("https://api.gumroad.com/v2/licenses/verify", data=data)
                 
                 try:
-                    with urllib.request.urlopen(req, timeout=10) as response:
+                    with urllib.request.urlopen(req, timeout=10, context=catalog_tls_context()) as response:
                         res_data = json.loads(response.read().decode('utf-8'))
                         purchase = res_data.get("purchase")
                         if res_data.get("success") is True and isinstance(purchase, dict) and purchase.get("refunded") is False:
