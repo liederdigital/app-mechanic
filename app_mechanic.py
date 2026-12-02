@@ -220,6 +220,11 @@ def drive_rollout_unverified(name, bundle_id, installed, catalog):
         bool(installed and catalog) and catalog > installed and catalog[0] - installed[0] <= 1
     )
 
+def different_same_day_build(name, bundle_id, installed, catalog):
+    return (name.lower() == "chatgpt" or bundle_id == "com.openai.codex") and (
+        len(installed) >= 2 and len(catalog) >= 2 and installed[:2] == catalog[:2] and catalog > installed
+    )
+
 def parse_version(v):
     if not v:
         return []
@@ -1721,13 +1726,10 @@ def _run_scan_impl():
                     # and does not auto-upgrade across major year-version jumps unless manually installed.
                     elif name_clean.lower() == 'xmind' and p_inst[0] < p_late[0]:
                         status = "up_to_date"
-                    # ChatGPT (`com.openai.codex`): OpenAI's in-app updater queries a cohort-gated endpoint
-                    # (`updates.oaistatic.com/codex/app/appcast?installation_id=...&plan_type=...`) while Homebrew Cask
-                    # scrapes static `persistent.oaistatic.com/codex-app-prod/appcast.xml`. When both share the same
-                    # `YY.MMDD` release date (`26.1029.61003` vs `26.1029.70936`), treat the release as up to date.
-                    elif (name_clean.lower() == 'chatgpt' or bundle_id == 'com.openai.codex') and len(p_inst) >= 2 and len(p_late) >= 2 and p_inst[:2] == p_late[:2]:
-                        latest_ver = installed_ver
-                        status = "up_to_date"
+                    # The public feed identifies a build, but cannot identify this device's cohort.
+                    elif different_same_day_build(name_clean, bundle_id, p_inst_padded, p_late_padded):
+                        status = "unchecked"
+                        source_label += " (same-day catalog build; device eligibility unverified)"
                     # Google Drive (`com.google.drivefs`): Homebrew Cask (`google-drive`) tracks Google's 5% staged
                     # rollout DMG (`dl.google.com/drive-file-stream/5-percent/GoogleDrive.dmg`), while GoogleUpdater's
                     # `Stable` cohort rolls out major/minor updates in phased rings (e.g. 133.0.2 vs 134.0.1).
