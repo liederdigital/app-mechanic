@@ -142,15 +142,19 @@ def save_history(entry):
     except Exception as e:
         print(f"Failed to save history: {e}")
 
+def catalog_tls_context():
+    context = ssl.create_default_context()
+    # Bundled Python can lack OpenSSL's build-time CA path. macOS supplies this bundle.
+    if sys.platform == "darwin" and os.path.isfile("/etc/ssl/cert.pem"):
+        context.load_verify_locations(cafile="/etc/ssl/cert.pem")
+    return context
+
 def fetch_brew_casks():
     print("Fetching Homebrew Cask database...")
     url = "https://formulae.brew.sh/api/cask.json"
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     
-    # Use unverified context to bypass SSL certificate issues inside py2app bundles
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    ctx = catalog_tls_context()
     
     try:
         with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
@@ -376,9 +380,7 @@ def get_uv_tools():
     try:
         ls_res = subprocess.run([uv_bin, "tool", "list"], capture_output=True, text=True, timeout=15)
         if ls_res.returncode == 0:
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
+            ctx = catalog_tls_context()
             for line in ls_res.stdout.splitlines():
                 m = re.match(r'^([a-zA-Z0-9_\-\.]+)\s+v?([0-9][^\s]*)$', line.strip())
                 if m:
@@ -414,9 +416,7 @@ def get_ai_cli_tools():
     print("Checking AI & Vibe-Coding CLI tools...")
     tools = []
     seen_bins = set()
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    ctx = catalog_tls_context()
     local_bin = os.path.expanduser("~/.local/bin")
 
     def version_is_newer(inst_str, late_str):
@@ -1008,9 +1008,7 @@ def fetch_brew_formula_latest(formula_name):
     """Fetch the latest stable version of a Homebrew formula from formulae.brew.sh."""
     url = f"https://formulae.brew.sh/api/formula/{formula_name}.json"
     req = urllib.request.Request(url, headers={"User-Agent": "AppMechanic-macOS"})
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    ctx = catalog_tls_context()
     try:
         with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -1071,9 +1069,7 @@ def check_app_mechanic_github_update(installed_ver):
     """Fetch the latest App Mechanic release version from GitHub Releases."""
     url = "https://api.github.com/repos/liederdigital/app-mechanic/releases/latest"
     req = urllib.request.Request(url, headers={"User-Agent": "AppMechanic-macOS"})
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    ctx = catalog_tls_context()
     try:
         with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="ignore"))
@@ -1088,9 +1084,7 @@ def check_mothsoftware_kaju_update(installed_ver):
     """Fetch Moth Software's signed Kaju feed (UpdateInformation.json) for Mail Archiver X."""
     url = "https://www.mothsoftware.com/UpdateInformation.json"
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    ctx = catalog_tls_context()
     try:
         with urllib.request.urlopen(req, timeout=6, context=ctx) as resp:
             raw = resp.read().decode("utf-8", errors="ignore")
@@ -1119,9 +1113,7 @@ def check_sparkle_appcast_update(feed_url, installed_ver):
     if not feed_url or not feed_url.startswith("http"):
         return installed_ver
     req = urllib.request.Request(feed_url, headers={"User-Agent": "AppMechanic-macOS/1.0"})
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    ctx = catalog_tls_context()
     try:
         with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
             xml = resp.read().decode("utf-8", "ignore")
@@ -1143,9 +1135,7 @@ def check_4kdownload_appcast_update(feed_url):
     if not feed_url or not feed_url.startswith("http"):
         return None
     req = urllib.request.Request(feed_url, headers={"User-Agent": "AppMechanic-macOS/1.0"})
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    ctx = catalog_tls_context()
     try:
         with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
             xml = resp.read().decode("utf-8", "ignore")
@@ -1176,9 +1166,7 @@ def check_electron_updater_feed(bundle_path, installed_ver):
             yml_text = f.read()
         provider_m = re.search(r'^\s*provider:\s*([^\s#]+)', yml_text, re.M)
         provider = provider_m.group(1).strip(" '\"") if provider_m else ""
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
+        ctx = catalog_tls_context()
         if provider == "generic":
             url_m = re.search(r'^\s*url:\s*([^\s#]+)', yml_text, re.M)
             base_url = url_m.group(1).strip(" '\"") if url_m else ""
@@ -1830,9 +1818,7 @@ def _run_scan_impl():
                 source_label = "Sparkle Appcast Feed"
             elif bundle_id == "com.mediahuman.Video Converter" or name_clean.lower() == "mediahuman video converter":
                 try:
-                    ctx_mh = ssl.create_default_context()
-                    ctx_mh.check_hostname = False
-                    ctx_mh.verify_mode = ssl.CERT_NONE
+                    ctx_mh = catalog_tls_context()
                     req_mh = urllib.request.Request("https://www.mediahuman.net/files/VideoConverter2.xml", headers={"User-Agent": "AppMechanic-macOS/1.0"})
                     with urllib.request.urlopen(req_mh, timeout=5, context=ctx_mh) as resp_mh:
                         xml_mh = resp_mh.read().decode("utf-8", "ignore")
