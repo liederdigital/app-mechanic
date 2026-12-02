@@ -169,19 +169,20 @@ def get_mas_outdated():
                 if not line:
                     continue
                 match = re.match(r'^(\d+)\s+(.*?)\s+\(([\d\.]+)\s+->\s+([\d\.]+)\)$', line.strip())
-                if match:
-                    app_id, name, inst_v, late_v = match.groups()
-                    outdated[name.lower()] = {
-                        "installed": inst_v,
-                        "latest": late_v,
-                        "id": app_id
-                    }
+                if not match:
+                    return None
+                app_id, name, inst_v, late_v = match.groups()
+                outdated[name.lower()] = {
+                    "installed": inst_v,
+                    "latest": late_v,
+                    "id": app_id
+                }
             return outdated
     except FileNotFoundError:
         print("Note: 'mas' command line tool not found. Skipping App Store CLI checks.")
     except Exception as e:
         print(f"Warning: Failed checking mas updates: {e}")
-    return {}
+    return None
 
 def get_mas_installed():
     try:
@@ -1542,7 +1543,7 @@ def _run_scan_impl():
         else:
             install_method = "Manual / OS"
 
-        if name_clean.lower() in mas_outdated:
+        if mas_outdated is not None and name_clean.lower() in mas_outdated:
             mas_info = mas_outdated[name_clean.lower()]
             status = "outdated"
             if is_marked_false_alarm(display_name, mas_info["installed"]) or is_marked_false_alarm(name_clean, mas_info["installed"]):
@@ -1575,8 +1576,8 @@ def _run_scan_impl():
                 "name": display_name,
                 "launch_name": name_clean,
                 "installed": installed_ver,
-                "latest": installed_ver,
-                "status": "up_to_date",
+                "latest": installed_ver if mas_outdated is not None else "Unknown",
+                "status": "up_to_date" if mas_outdated is not None else "unchecked",
                 "source": "Mac App Store",
                 "install_method": install_method,
                 "homepage": mas_homepage,
@@ -1910,7 +1911,7 @@ def _run_scan_impl():
     total = len(report_data)
     outdated = sum(1 for x in report_data if x["status"] == "outdated")
     ignored = sum(1 for x in report_data if x["status"] == "ignored")
-    up_to_date = total - outdated - ignored
+    up_to_date = sum(x["status"] in {"up_to_date", "false_alarm"} for x in report_data)
     healthy = up_to_date + ignored
     pct = round((healthy / total) * 100, 1) if total > 0 else 0
     
@@ -1943,7 +1944,7 @@ def get_html_content():
     total = len(cached_scan_data)
     outdated = sum(1 for x in cached_scan_data if x["status"] == "outdated")
     ignored = sum(1 for x in cached_scan_data if x["status"] == "ignored")
-    up_to_date = total - outdated - ignored
+    up_to_date = sum(x["status"] in {"up_to_date", "false_alarm"} for x in cached_scan_data)
     healthy = up_to_date + ignored
     pct = round((healthy / total) * 100, 1) if total > 0 else 0
     stroke_offset = 226 - (226 * pct / 100)
@@ -2904,7 +2905,7 @@ def get_html_content():
             const outdated = data.filter(x => x.status === 'outdated').length;
             const ignored = data.filter(x => x.status === 'ignored').length;
             const falseAlarms = data.filter(x => x.status === 'false_alarm').length;
-            const upToDate = total - outdated - ignored;
+            const upToDate = data.filter(x => x.status === 'up_to_date' || x.status === 'false_alarm').length;
             const healthy = upToDate + ignored;
             const pct = total > 0 ? Math.round((healthy / total) * 1000) / 10 : 0;
 
@@ -2963,7 +2964,10 @@ def get_html_content():
                 let statusLabel = 'Update Available';
                 let statusEmoji = '🔴';
                 
-                if (row.status === 'up_to_date') {
+                if (row.status === 'unchecked') {
+                    statusLabel = 'Not verified';
+                    statusEmoji = '⚪';
+                } else if (row.status === 'up_to_date') {
                     statusLabel = 'Up to Date';
                     statusEmoji = '🟢';
                 } else if (row.status === 'ignored') {
