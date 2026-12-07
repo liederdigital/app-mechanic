@@ -83,9 +83,10 @@ is_scanning = False
 scan_lock = threading.Lock()
 
 HISTORY_DIR = os.path.expanduser("~/Library/Application Support/AppMechanic")
-APP_VERSION = "0.6.10"
+APP_VERSION = "0.6.11"
 HISTORY_FILE = os.path.join(HISTORY_DIR, "history.json")
 LICENSE_FILE = os.path.join(HISTORY_DIR, "license.json")
+GUMROAD_PRODUCT_ID = "iM_J0YmI3uSqvclJ7I3uFQ=="
 
 RETIRED_DEVELOPMENT_KEY_HASH = "14197a5cc2fdd7254604a791eae2e02bd3e23a448230367ce249fe3192b94b12"
 
@@ -2852,7 +2853,7 @@ def get_html_content():
             <p style="color: var(--text-secondary); margin-bottom: 1.5rem; font-size: 0.9rem;">
                 App Mechanic is free to scan your macOS apps. Upgrade to Pro to unlock AI &amp; CLI tool scanning (Claude Code, Grok, Meta Muse, Vibe, OpenClaw, Homebrew, NPM, uv), one-click app launching, and release ignoring.
             </p>
-            <input type="text" id="licenseKeyInput" aria-label="Gumroad license key or promo code" placeholder="Enter Gumroad License Key or Promo Code" style="width: 100%; padding: 0.8rem; border-radius: 6px; border: 1px solid var(--card-border); background: var(--card-bg); color: white; margin-bottom: 1rem; box-sizing: border-box;">
+            <input type="text" id="licenseKeyInput" aria-label="Gumroad license key" placeholder="Enter Gumroad License Key" style="width: 100%; padding: 0.8rem; border-radius: 6px; border: 1px solid var(--card-border); background: var(--card-bg); color: white; margin-bottom: 1rem; box-sizing: border-box;">
             <div style="display: flex; gap: 1rem; justify-content: center;">
                 <button onclick="document.getElementById('unlockModal').style.display='none'" class="btn" style="flex: 1;">Cancel</button>
                 <button onclick="activateLicense()" id="btnActivate" class="btn" style="flex: 1; background: var(--accent-blue); color: white; border-color: var(--accent-blue);">Activate</button>
@@ -4322,7 +4323,7 @@ class DashboardHTTPRequestHandler(BaseHTTPRequestHandler):
         elif self.path.startswith('/api/activate'):
             from urllib.parse import urlparse, parse_qs
             query_components = parse_qs(urlparse(self.path).query)
-            key = query_components.get('key', [''])[0]
+            key = query_components.get('key', [''])[0].strip()
             if not key:
                 self.send_response(400)
                 self.send_header('Content-type', 'application/json')
@@ -4335,8 +4336,7 @@ class DashboardHTTPRequestHandler(BaseHTTPRequestHandler):
                 import urllib.parse
                 import urllib.request
                 
-                product_permalink = "appmechanic"
-                data = urllib.parse.urlencode({"product_permalink": product_permalink, "license_key": key}).encode('utf-8')
+                data = urllib.parse.urlencode({"product_id": GUMROAD_PRODUCT_ID, "license_key": key}).encode('utf-8')
                 req = urllib.request.Request("https://api.gumroad.com/v2/licenses/verify", data=data)
                 
                 try:

@@ -19,8 +19,8 @@ elsewhere ([`LICENSE`](LICENSE)).
 | Review | Human, Ron Stauffer (cross-machine testing on macOS across MacBook Air, MacBook Pro, and iMac; screenshot and Terminal verification); also reviewed by Claude Code (`#1`) |
 | Directed by | Ron Stauffer |
 | Human owner | Ron Stauffer (Lieder Digital, LLC), product direction, multi-Mac testing, Apple Developer ID signing/notarization & Gumroad configuration, release approval |
-| Era | 2026-07-27 to 2026-12-02 (UTC; converted from America/Denver on 2026-11-21) |
-| Status | active (`v0.6.10`) |
+| Era | 2026-07-27 to 2026-12-07 (UTC; converted from America/Denver on 2026-11-21) |
+| Status | active (`v0.6.11`) |
 
 ## How the work was done
 
@@ -32,6 +32,7 @@ Dates are UTC, converted from America/Denver on 2026-11-21 (see Evidence limits)
 
 | Date | Builder | Role | Surface | Model / mode | Contribution | Evidence |
 |---|---|---|---|---|---|---|
+| 2026-12-07 | Google Antigravity | built, deployed | desktop app | Gemini 4 Neon (High) (shown by the tool) | Release `v0.6.11`: fixed Gumroad Pro license verification (`/api/activate`) to send `product_id` instead of deprecated `product_permalink` (resolving HTTP 500 rejections on real Gumroad license keys), trimmed pasted license key whitespace, updated the Unlock Pro modal placeholder copy, expanded [`tests/test_license.py`](tests/test_license.py), bumped version metadata to `0.6.11`, and packaged/notarized `AppMechanic-v0.6.11-Signed.zip` | `v0.6.11`, [`app_mechanic.py`](app_mechanic.py), [`tests/test_license.py`](tests/test_license.py), [`setup.py`](setup.py), [`build.sh`](build.sh), [`README.md`](README.md), [`NOTES.md`](NOTES.md) |
 | 2026-12-02 | Google Antigravity | reviewed, built, deployed | desktop app | Gemini 4 Neon (High) (shown by the tool) | Release `v0.6.10`: reviewed and merged audit PRs `#15`–`#19` onto `main`; added active-browser auto-detection and zero-permission Browser Update Guide modal (copyable `chrome://`/`brave://`/`edge://`/`vivaldi://`/`opera://` URLs, menu-bar steps, and direct macOS Software Update launcher `/api/open_software_update` for Safari); switched dashboard table to fixed balanced columns with clean multi-line/ellipsized version wrapping to eliminate horizontal scrolling; polished `"unchecked"` status badge, filter pill, sort order, and verified-app Health Score denominator; wired `/api/activate` to use `catalog_tls_context()`; added unit tests in [`tests/test_dashboard_ui.py`](tests/test_dashboard_ui.py); bumped version metadata to `0.6.10` and packaged/notarized `AppMechanic-v0.6.10-Signed.zip` | `v0.6.10`, [`app_mechanic.py`](app_mechanic.py), [`setup.py`](setup.py), [`build.sh`](build.sh), [`README.md`](README.md), [`NOTES.md`](NOTES.md), [`tests/test_dashboard_ui.py`](tests/test_dashboard_ui.py), `#14`, `#15`, `#16`, `#17`, `#18`, `#19` |
 | 2026-12-02 | OpenAI Codex | built and tested | Codex cloud workspace | GPT-6 (session instructions), exact variant and setting Unknown | F07 — Verify certificates and hostnames for catalog requests; F06 — Require purchase verification for license activation; F08 — Distinguish unavailable App Store checks from current apps; F09 — Keep catalog versions visible during Google Drive staged rollouts; F39 — Show distinct same-day catalog builds as unverified. | `#15`, `#16`, `#17`, `#18`, `#19` |
 | 2026-11-30 | OpenAI Codex | built | Codex cloud workspace | GPT-6 family (session instructions), exact variant and setting Unknown | Improve active-filter contrast and dashboard field names. | This pull request |
