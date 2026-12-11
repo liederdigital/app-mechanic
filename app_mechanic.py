@@ -221,6 +221,179 @@ def drive_rollout_unverified(name, bundle_id, installed, catalog):
         bool(installed and catalog) and catalog > installed and catalog[0] - installed[0] <= 1
     )
 
+def google_earth_rollout_unverified(name, bundle_id, installed, catalog, install_method="Manual / OS"):
+    if install_method == "Homebrew":
+        return False
+    is_earth = (
+        (name or "").lower() == "google earth pro"
+        or (bundle_id or "").lower() == "com.google.googleearthpro"
+    )
+    return (
+        is_earth
+        and len(installed) >= 3
+        and len(catalog) >= 3
+        and installed[:3] == catalog[:3]
+        and catalog > installed
+    )
+
+def _parse_semver_triplet(ver_str):
+    if not ver_str:
+        return None
+    m = re.match(r'^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?', str(ver_str).strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2) or 0), int(m.group(3) or 0))
+
+def _parse_range_parts(raw):
+    s = raw.strip().lstrip("vV")
+    if s in ("*", "x", "X", ""):
+        return ()
+    # Strip prerelease/build metadata for numeric engine comparison
+    s = re.split(r'[-+]', s, maxsplit=1)[0]
+    parts = s.split(".")
+    nums = []
+    for p in parts[:3]:
+        if p in ("*", "x", "X", ""):
+            break
+        if not p.isdigit():
+            return None
+        nums.append(int(p))
+    return tuple(nums)
+
+def _match_semver_comparator(ver, token):
+    tok = token.strip()
+    if not tok or tok in ("*", "x", "X"):
+        return True
+    m = re.match(r'^(>=|<=|>|<|\^|~|=)?\s*(.+)$', tok)
+    if not m:
+        return None
+    op = m.group(1) or "="
+    parts = _parse_range_parts(m.group(2))
+    if parts is None:
+        return None
+    if not parts:
+        return True
+    major = parts[0]
+    minor = parts[1] if len(parts) > 1 else None
+    patch = parts[2] if len(parts) > 2 else None
+    lower = (major, minor or 0, patch or 0)
+
+    if op == ">=":
+        return ver >= lower
+    if op == ">":
+        if len(parts) == 3:
+            return ver > lower
+        if len(parts) == 2:
+            return ver >= (major, minor + 1, 0)
+        return ver >= (major + 1, 0, 0)
+    if op == "<=":
+        if len(parts) == 3:
+            return ver <= lower
+        if len(parts) == 2:
+            return ver < (major, minor + 1, 0)
+        return ver < (major + 1, 0, 0)
+    if op == "<":
+        return ver < lower
+    if op == "^":
+        if major > 0:
+            upper = (major + 1, 0, 0)
+        elif minor is not None and minor > 0:
+            upper = (0, minor + 1, 0)
+        elif patch is not None:
+            upper = (0, 0, patch + 1)
+        else:
+            upper = (1, 0, 0)
+        return lower <= ver < upper
+    if op == "~":
+        if minor is not None:
+            upper = (major, minor + 1, 0)
+        else:
+            upper = (major + 1, 0, 0)
+        return lower <= ver < upper
+    # Exact or x-range (=)
+    if len(parts) == 3:
+        return ver == lower
+    if len(parts) == 2:
+        return lower <= ver < (major, minor + 1, 0)
+    return lower <= ver < (major + 1, 0, 0)
+
+def satisfies_node_engine(node_version, engine_range):
+    """Return True if node_version satisfies an npm engines.node semver range (fails open on unparseable inputs)."""
+    ver = _parse_semver_triplet(node_version)
+    if not ver or not engine_range or not str(engine_range).strip():
+        return True
+    clauses = [c.strip() for c in str(engine_range).split("||") if c.strip()]
+    if not clauses:
+        return True
+    any_parsed = False
+    for clause in clauses:
+        # Convert hyphen ranges ("18.0.0 - 22.x") into comparator pairs
+        clause_norm = re.sub(r'(\S+)\s+-\s+(\S+)', r'>=\1 <=\2', clause)
+        # Attach space-separated operators (">= 24.0.0" -> ">=24.0.0")
+        clause_norm = re.sub(r'(>=|<=|>|<|\^|~|=)\s+', r'\1', clause_norm)
+        tokens = clause_norm.split()
+        if not tokens:
+            continue
+        clause_ok = True
+        clause_parsed = False
+        for tok in tokens:
+            res = _match_semver_comparator(ver, tok)
+            if res is None:
+                clause_ok = None
+                break
+            clause_parsed = True
+            if not res:
+                clause_ok = False
+                break
+        if clause_parsed:
+            any_parsed = True
+        if clause_ok is True:
+            return True
+    return not any_parsed
+
+def build_npm_update_cmd(app_name):
+    return f"npm install -g {app_name}@latest"
+
+def get_node_version_for_npm(npm_bin, env=None):
+    candidates = []
+    if npm_bin and npm_bin != "npm":
+        candidates.append(os.path.join(os.path.dirname(npm_bin), "node"))
+        try:
+            real_dir = os.path.dirname(os.path.realpath(npm_bin))
+            cand = os.path.join(real_dir, "node")
+            if cand not in candidates:
+                candidates.append(cand)
+        except OSError:
+            pass
+    candidates.append("node")
+    for node_bin in candidates:
+        try:
+            if node_bin != "node" and not (os.path.exists(node_bin) and os.access(node_bin, os.X_OK)):
+                continue
+            res = subprocess.run([node_bin, "--version"], capture_output=True, text=True, timeout=5, env=env)
+            if res.returncode == 0 and res.stdout.strip():
+                return res.stdout.strip()
+        except Exception:
+            continue
+    return ""
+
+def get_npm_package_node_engine(npm_bin, pkg_name, pkg_version, env=None):
+    try:
+        res = subprocess.run(
+            [npm_bin, "view", f"{pkg_name}@{pkg_version}", "engines.node", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=env,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            parsed = json.loads(res.stdout)
+            if isinstance(parsed, str):
+                return parsed.strip()
+    except Exception:
+        pass
+    return ""
+
 def different_same_day_build(name, bundle_id, installed, catalog):
     return (name.lower() == "chatgpt" or bundle_id == "com.openai.codex") and (
         len(installed) >= 2 and len(catalog) >= 2 and installed[:2] == catalog[:2] and catalog > installed
@@ -341,8 +514,14 @@ def get_npm_tools():
             continue
         checked_bins.add(real_bin)
         try:
-            ls_res = subprocess.run([npm_bin, "ls", "-g", "--depth=0", "--json"], capture_output=True, text=True, timeout=15)
-            outdated_res = subprocess.run([npm_bin, "outdated", "-g", "--json"], capture_output=True, text=True, timeout=15)
+            npm_env = os.environ.copy()
+            if npm_bin != "npm":
+                bin_dir = os.path.dirname(npm_bin)
+                if bin_dir:
+                    npm_env["PATH"] = bin_dir + os.pathsep + npm_env.get("PATH", "")
+            ls_res = subprocess.run([npm_bin, "ls", "-g", "--depth=0", "--json"], capture_output=True, text=True, timeout=15, env=npm_env)
+            outdated_res = subprocess.run([npm_bin, "outdated", "-g", "--json"], capture_output=True, text=True, timeout=15, env=npm_env)
+            active_node_ver = get_node_version_for_npm(npm_bin, env=npm_env)
             
             installed = {}
             if ls_res.returncode in [0, 1]:
@@ -369,17 +548,23 @@ def get_npm_tools():
                 seen.add(name)
                 latest = version
                 status = "up_to_date"
+                source = "NPM Global"
                 if name in outdated:
                     latest = outdated[name].get("latest", version)
                     if latest != version:
-                        status = "outdated"
+                        node_engine = get_npm_package_node_engine(npm_bin, name, latest, env=npm_env) if active_node_ver else ""
+                        if node_engine and not satisfies_node_engine(active_node_ver, node_engine):
+                            status = "unchecked"
+                            source = f"NPM Global (requires Node {node_engine}; installed {active_node_ver})"
+                        else:
+                            status = "outdated"
                         
                 tools.append({
                     "name": name,
                     "installed": version,
                     "latest": latest,
                     "status": status,
-                    "source": "NPM Global",
+                    "source": source,
                     "install_method": "NPM",
                     "homepage": f"https://www.npmjs.com/package/{name}",
                     "type": "cli"
@@ -1739,6 +1924,12 @@ def _run_scan_impl():
                     # rollout DMG (`dl.google.com/drive-file-stream/5-percent/GoogleDrive.dmg`), while GoogleUpdater's
                     # `Stable` cohort rolls out major/minor updates in phased rings (e.g. 133.0.2 vs 134.0.1).
                     elif drive_rollout_unverified(name_clean, bundle_id, p_inst_padded, p_late_padded):
+                        source_label += " (staged rollout; device eligibility unverified)"
+                        status = "unchecked"
+                    # Google Earth Pro (`com.Google.GoogleEarthPro`): Homebrew Cask (`google-earth-pro`) tracks
+                    # Google's direct DMG immediately (e.g. 7.3.7.1463), while GoogleUpdater rolls out updates
+                    # in staged Omaha cohorts (e.g. 10% 'External updates') for Manual / OS installs.
+                    elif google_earth_rollout_unverified(name_clean, bundle_id, p_inst_padded, p_late_padded, install_method):
                         source_label += " (staged rollout; device eligibility unverified)"
                         status = "unchecked"
                     else:
@@ -4076,7 +4267,7 @@ class DashboardHTTPRequestHandler(BaseHTTPRequestHandler):
             if app_name and install_method:
                 cmd = ""
                 if install_method == "NPM":
-                    cmd = f"npm install -g --force {app_name}@latest"
+                    cmd = build_npm_update_cmd(app_name)
                 elif install_method == "Pipx":
                     cmd = f"pipx upgrade {app_name}"
                 elif install_method == "uv":

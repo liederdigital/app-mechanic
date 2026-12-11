@@ -245,7 +245,44 @@ When an app reports a mismatch that is not a bug in App Mechanic’s parser, but
 * Meanwhile, `GoogleUpdater` manages `com.google.drivefs` silently on the `Stable` cohort (`133.0.2.0` in `/Library/Application Support/Google/GoogleUpdater/prefs.json`), rolling out updates in phased rings with no manual in-app update button.
 
 #### App Mechanic Handling
-* Updated `_run_scan_impl()` in `app_mechanic.py` so that for `Google Drive` (`com.google.drivefs`), staged 1-major-version rollout drift (`(p_late[0] - p_inst[0]) <= 1`) is treated as `up_to_date` (`latest_ver = installed_ver`), while still alerting if an install falls 2+ major versions behind.
+* Updated `_run_scan_impl()` in `app_mechanic.py` so that for `Google Drive` (`com.google.drivefs`), staged 1-major-version rollout drift (`(p_late[0] - p_inst[0]) <= 1`) is marked `unchecked` (`staged rollout; device eligibility unverified`), while still alerting if an install falls 2+ major versions behind.
+
+---
+
+### 13. Google Earth Pro (`google-earth-pro` / `com.Google.GoogleEarthPro`) — Direct DMG vs. GoogleUpdater Staged Cohort
+* **Report Date:** 2026-12-10
+* **App / Tool:** `Google Earth Pro` (`/Applications/Google Earth Pro.app`, `com.Google.GoogleEarthPro`)
+* **Installed Version:** `7.3.7.1327`
+* **Reported Latest:** `7.3.7.1463`
+* **Catalog Source:** Homebrew Cask (`google-earth-pro`)
+* **Install Method:** Manual / OS
+* **Classification:** Upstream Direct DMG vs. GoogleUpdater Staged Omaha Cohort
+
+#### Upstream Context & Root Cause
+* Homebrew Cask `google-earth-pro` indexes Google's direct download DMG (`dl.google.com/dl/earth/client/advanced/current/googleearthpromac-intel-7.3.7.dmg`), which updates immediately when Google posts a new build (`7.3.7.1463`).
+* For `Manual / OS` installs managed by `GoogleUpdater` (`com.google.googleearthpro.intel`), Google rolls out builds in staged Omaha cohorts (e.g. `1:ys3:4059@0.1`, `"External updates"`) and returns `updatecheck: noupdate` for ineligible Macs, with no manual in-app update button.
+
+#### App Mechanic Handling
+* Added `google_earth_rollout_unverified()` in `app_mechanic.py` so that for non-Homebrew installs of Google Earth Pro, build-number drift within the same `major.minor.patch` line (`7.3.7.x`) is marked `unchecked` (`staged rollout; device eligibility unverified`), while Homebrew installs and major/minor/patch jumps continue to alert normally.
+
+---
+
+### 14. Global NPM Packages Requiring Newer Node.js (e.g. `n8n` `2.35.7` → `2.50.9`)
+* **Report Date:** 2026-12-10
+* **App / Tool:** `n8n` (NPM Global)
+* **Installed Version:** `2.35.7` (on Node `v22.24.0`)
+* **Reported Latest:** `2.50.9` (`engines.node: >=24.0.0`)
+* **Catalog Source:** NPM Global
+* **Install Method:** NPM
+* **Classification:** Incompatible `engines.node` Runtime Requirement + Forced Update Override
+
+#### Upstream Context & Root Cause
+* `npm outdated -g --json` reports the latest published version regardless of `engines.node`. When `n8n@2.50.9` dropped Node 22 in favor of `>=24.0.0`, its native dependency `isolated-vm@7.0.2` lacked Node 22 prebuilds and failed during `node-gyp` source rebuild.
+* Passing `--force` in `npm install -g --force <pkg>@latest` bypassed npm's safety protections and left the global package broken mid-install.
+
+#### App Mechanic Handling
+* Added `satisfies_node_engine()` and `engines.node` verification in `get_npm_tools()` so global NPM updates whose latest release requires a different Node.js version are marked `unchecked` with the required vs. installed Node version in the source note (instead of offering a broken 1-click update).
+* Removed `--force` from `build_npm_update_cmd()` in `/api/update_cli` so global NPM upgrades run `npm install -g <pkg>@latest`.
 
 ---
 
