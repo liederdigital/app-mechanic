@@ -550,8 +550,11 @@ def get_npm_tools():
                 status = "up_to_date"
                 source = "NPM Global"
                 if name in outdated:
-                    latest = outdated[name].get("latest", version)
-                    if latest != version:
+                    candidate_latest = outdated[name].get("latest", version)
+                    p_inst = parse_version(version)
+                    p_late = parse_version(candidate_latest)
+                    if candidate_latest != version and (not p_inst or not p_late or p_late > p_inst):
+                        latest = candidate_latest
                         node_engine = get_npm_package_node_engine(npm_bin, name, latest, env=npm_env) if active_node_ver else ""
                         if node_engine and not satisfies_node_engine(active_node_ver, node_engine):
                             status = "unchecked"
@@ -2523,7 +2526,7 @@ def get_html_content():
 
         /* App Table */
         .table-responsive {
-            overflow-x: auto;
+            overflow: visible;
             border-radius: 14px;
         }
 
@@ -2536,6 +2539,9 @@ def get_html_content():
         }
 
         @media (max-width: 900px) {
+            .table-responsive {
+                overflow-x: auto;
+            }
             table {
                 min-width: 780px;
             }
@@ -2739,7 +2745,7 @@ def get_html_content():
         }
 
         .tooltip-popup {
-            visibility: hidden;
+            display: none;
             background: rgba(15, 23, 42, 0.95);
             color: #fff;
             text-align: center;
@@ -2748,12 +2754,12 @@ def get_html_content():
             border: 1px solid rgba(255,255,255,0.1);
             position: absolute;
             z-index: 100;
-            bottom: 150%;
+            bottom: calc(100% + 8px);
             left: 50%;
             transform: translateX(-50%);
-            opacity: 0;
-            transition: opacity 0.15s ease-in-out;
-            white-space: nowrap;
+            width: max-content;
+            max-width: 280px;
+            white-space: normal;
             font-size: 0.75rem;
             pointer-events: none;
             box-shadow: 0 4px 12px rgba(0,0,0,0.5);
@@ -2772,9 +2778,21 @@ def get_html_content():
             border-color: rgba(15, 23, 42, 0.95) transparent transparent transparent;
         }
 
+        .tooltip-popup.tooltip-right {
+            left: auto;
+            right: 0;
+            transform: none;
+            white-space: nowrap;
+        }
+
+        .tooltip-popup.tooltip-right::after {
+            left: auto;
+            right: 10px;
+            margin-left: 0;
+        }
+
         .custom-tooltip-wrapper:hover .tooltip-popup {
-            visibility: visible;
-            opacity: 1;
+            display: block;
         }
 
         @keyframes pulse-border {
@@ -3470,7 +3488,7 @@ def get_html_content():
                 actionsHtml += `</div>`;
                 actionsHtml += `<div class="custom-tooltip-wrapper" style="flex-shrink: 0;">
                     <button class="action-btn" style="padding: 0.3rem 0.45rem; border-color: rgba(244, 63, 94, 0.35); color: #fda4af; background: rgba(244, 63, 94, 0.08);" onclick="openUpdateErrorModal('${escName}', '${escInst}', '${escLate}', '${escSrc}', '${escMeth}', '${escCmd}')">⚠️</button>
-                    <span class="tooltip-popup">Report / Log Update Error</span>
+                    <span class="tooltip-popup tooltip-right">Report / Log Update Error</span>
                 </div>`;
                 actionsHtml += `</div>`;
                 
@@ -3536,9 +3554,9 @@ def get_html_content():
                     </td>
                     <td>${versionsHtml}</td>
                     <td>
-                        <div class="custom-tooltip-wrapper">
-                            <span class="source-tag" style="background: ${installBg}; color: ${installColor}; border: 1px solid ${installBorder}; min-width: 96px; max-width: 112px; text-align: center; display: inline-block; box-sizing: border-box;">${row.install_method}</span>
-                            <span class="tooltip-icon" onclick="alert('Update Source: ' + '${escSrc}')">?</span>
+                        <div class="custom-tooltip-wrapper" style="max-width: 100%; min-width: 0;">
+                            <span class="source-tag" style="background: ${installBg}; color: ${installColor}; border: 1px solid ${installBorder}; flex: 0 1 104px; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; text-align: center; display: inline-block; box-sizing: border-box;">${row.install_method}</span>
+                            <span class="tooltip-icon" style="flex-shrink: 0;" onclick="alert('Update Source: ' + '${escSrc}')">?</span>
                             <span class="tooltip-popup">${row.source}</span>
                         </div>
                     </td>

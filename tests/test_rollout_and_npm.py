@@ -158,6 +158,36 @@ class NpmNodeEngineTests(unittest.TestCase):
         self.assertEqual(tools[0]["status"], "outdated")
         self.assertEqual(tools[0]["source"], "NPM Global")
 
+    def test_get_npm_tools_ignores_lower_latest_version(self):
+        def make_res(stdout, rc=0):
+            m = MagicMock()
+            m.returncode = rc
+            m.stdout = stdout
+            return m
+
+        ls_json = json.dumps({"dependencies": {"n8n": {"version": "2.50.11"}}})
+        outdated_json = json.dumps({"n8n": {"current": "2.50.11", "latest": "1.123.109"}})
+
+        def fake_run(cmd, **kwargs):
+            if cmd[1:3] == ["ls", "-g"]:
+                return make_res(ls_json)
+            if cmd[1:3] == ["outdated", "-g"]:
+                return make_res(outdated_json, rc=1)
+            if cmd[1] == "--version":
+                return make_res("v24.24.0\n")
+            return make_res("", rc=1)
+
+        with patch("app_mechanic.get_node_bin_dirs", return_value=[]), \
+             patch("app_mechanic.os.path.exists", side_effect=lambda p: p == "/opt/homebrew/bin/npm" or p == "/opt/homebrew/bin/node"), \
+             patch("app_mechanic.os.access", return_value=True), \
+             patch("app_mechanic.os.path.realpath", side_effect=lambda p: p), \
+             patch("app_mechanic.subprocess.run", side_effect=fake_run):
+            tools = get_npm_tools()
+
+        self.assertEqual(len(tools), 1)
+        self.assertEqual(tools[0]["status"], "up_to_date")
+        self.assertEqual(tools[0]["latest"], "2.50.11")
+
 
 if __name__ == "__main__":
     unittest.main()
