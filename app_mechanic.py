@@ -38,9 +38,25 @@ def _discover_extra_bin_dirs():
         dirs.extend(sorted(_glob.glob(pattern), reverse=True))
     return dirs
 
-for extra_bin in _discover_extra_bin_dirs():
-    if os.path.isdir(extra_bin) and extra_bin not in os.environ.get("PATH", ""):
-        os.environ["PATH"] = extra_bin + os.pathsep + os.environ.get("PATH", "")
+def build_augmented_path(existing_path, extra_dirs):
+    """Prepend existing directories from extra_dirs in priority order without reversing them."""
+    existing_parts = [p for p in (existing_path or "").split(os.pathsep) if p]
+    seen = set(existing_parts)
+    prefix = []
+    for d in extra_dirs:
+        if d and d not in seen and os.path.isdir(d):
+            prefix.append(d)
+            seen.add(d)
+    return os.pathsep.join(prefix + existing_parts)
+
+def clean_subprocess_env(base_env=None):
+    """Return a subprocess env without py2app bundle Python variables that break external Python tools."""
+    env = dict(os.environ if base_env is None else base_env)
+    for var in ("PYTHONPATH", "PYTHONHOME", "RESOURCEPATH"):
+        env.pop(var, None)
+    return env
+
+os.environ["PATH"] = build_augmented_path(os.environ.get("PATH", ""), _discover_extra_bin_dirs())
 
 def get_node_bin_dirs():
     """Return directories containing a runnable `node` binary, preferring Homebrew/system installs."""
@@ -493,12 +509,14 @@ def get_npm_tools():
     print("Checking NPM tools...")
     tools = []
     seen = set()
-    npm_bins = ["/opt/homebrew/bin/npm", os.path.expanduser("~/.local/bin/npm"), "/usr/local/bin/npm"]
+    npm_bins = []
     for nd in get_node_bin_dirs():
         cand_npm = os.path.join(nd, "npm")
         if cand_npm not in npm_bins:
             npm_bins.append(cand_npm)
-    npm_bins.append("npm")
+    for fallback_npm in ["/opt/homebrew/bin/npm", "/usr/local/bin/npm", os.path.expanduser("~/.local/bin/npm"), "npm"]:
+        if fallback_npm not in npm_bins:
+            npm_bins.append(fallback_npm)
     checked_bins = set()
     for npm_bin in npm_bins:
         try:
@@ -4243,7 +4261,7 @@ class DashboardHTTPRequestHandler(BaseHTTPRequestHandler):
                             target = sub_path
                         else:
                             target = app_name
-                        subprocess.Popen(["open", "-a", target])
+                        subprocess.Popen(["open", "-a", target], env=clean_subprocess_env())
                     self.send_response(200)
                     self.send_header('Content-type', 'application/json')
                     self.end_headers()
@@ -4306,7 +4324,7 @@ class DashboardHTTPRequestHandler(BaseHTTPRequestHandler):
                             do script "{escaped_cmd}"
                         end tell
                         '''
-                        subprocess.Popen(["osascript", "-e", applescript])
+                        subprocess.Popen(["osascript", "-e", applescript], env=clean_subprocess_env())
                         self.send_response(200)
                         self.send_header('Content-type', 'application/json')
                         self.end_headers()

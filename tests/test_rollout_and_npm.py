@@ -3,7 +3,9 @@ import unittest
 from unittest.mock import patch, MagicMock
 
 from app_mechanic import (
+    build_augmented_path,
     build_npm_update_cmd,
+    clean_subprocess_env,
     get_npm_tools,
     google_earth_rollout_unverified,
     satisfies_node_engine,
@@ -187,6 +189,31 @@ class NpmNodeEngineTests(unittest.TestCase):
         self.assertEqual(len(tools), 1)
         self.assertEqual(tools[0]["status"], "up_to_date")
         self.assertEqual(tools[0]["latest"], "2.50.11")
+
+    def test_build_augmented_path_preserves_priority_order(self):
+        extra = ["/opt/homebrew/bin", "/opt/homebrew/opt/node@24/bin", "/opt/homebrew/opt/node@22/bin"]
+        with patch("app_mechanic.os.path.isdir", return_value=True):
+            result = build_augmented_path("/usr/bin:/bin", extra)
+        parts = result.split(":")
+        self.assertEqual(
+            parts[:3],
+            ["/opt/homebrew/bin", "/opt/homebrew/opt/node@24/bin", "/opt/homebrew/opt/node@22/bin"],
+        )
+        self.assertLess(parts.index("/opt/homebrew/opt/node@24/bin"), parts.index("/opt/homebrew/opt/node@22/bin"))
+
+    def test_clean_subprocess_env_strips_py2app_python_vars(self):
+        cleaned = clean_subprocess_env({
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/Users/tester",
+            "PYTHONPATH": "/Applications/App Mechanic.app/Contents/Resources/lib/python3.14",
+            "PYTHONHOME": "/Applications/App Mechanic.app/Contents/Resources",
+            "RESOURCEPATH": "/Applications/App Mechanic.app/Contents/Resources",
+        })
+        self.assertEqual(cleaned["PATH"], "/usr/bin:/bin")
+        self.assertEqual(cleaned["HOME"], "/Users/tester")
+        self.assertNotIn("PYTHONPATH", cleaned)
+        self.assertNotIn("PYTHONHOME", cleaned)
+        self.assertNotIn("RESOURCEPATH", cleaned)
 
 
 if __name__ == "__main__":
