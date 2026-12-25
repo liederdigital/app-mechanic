@@ -21,7 +21,7 @@ OPTIONS = {
 setup(
     app=APP,
     name="App Mechanic",
+    version=OPTIONS["plist"]["CFBundleShortVersionString"],
     data_files=DATA_FILES,
     options={'py2app': OPTIONS},
-    setup_requires=['py2app'],
 )

@@ -1,0 +1,4 @@
+# macOS bundle only
+setuptools
+py2app
+pyobjc-framework-Cocoa

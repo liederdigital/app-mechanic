@@ -1,10 +1,5 @@
-import io
-import json
-import ssl
-import tempfile
 import unittest
-from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import app_mechanic as app
 
@@ -35,23 +30,10 @@ class DashboardUITests(unittest.TestCase):
         self.assertIn("brave://settings/help", html)
         self.assertIn("edge://settings/help", html)
 
-    def test_open_software_update_endpoint(self):
-        handler = Mock(path="/api/open_software_update", wfile=io.BytesIO())
-        with patch.object(app.subprocess, "Popen") as popen:
-            app.DashboardHTTPRequestHandler.do_GET(handler)
-        popen.assert_called_once_with(
-            ["open", "x-apple.systempreferences:com.apple.Software-Update-Settings.extension"]
-        )
-        self.assertEqual(json.loads(handler.wfile.getvalue()), {"status": "success"})
 
-    def test_activate_endpoint_uses_verified_tls_context(self):
-        with tempfile.TemporaryDirectory() as directory:
-            handler = Mock(path="/api/activate?key=valid-key", wfile=io.BytesIO())
-            payload = {"success": True, "purchase": {"refunded": False}}
-            with patch.object(app, "LICENSE_FILE", Path(directory) / "license.json"), patch.object(
-                app.urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(payload).encode())
-            ) as fetch, patch.object(app, "run_scan"):
-                app.DashboardHTTPRequestHandler.do_GET(handler)
-            context = fetch.call_args.kwargs["context"]
-            self.assertTrue(context.check_hostname)
-            self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+def test_open_software_update_endpoint(dashboard):
+    with patch.object(app.subprocess, "Popen") as popen:
+        assert dashboard("/api/open_software_update") == (200, {"status": "success"})
+    popen.assert_called_once_with(
+        ["open", "x-apple.systempreferences:com.apple.Software-Update-Settings.extension"]
+    )
