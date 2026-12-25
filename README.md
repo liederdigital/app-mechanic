@@ -2,7 +2,7 @@
 
 ![App Mechanic Icon](icon.jpg)
 
-**App Mechanic** is a sleek, zero-dependency macOS utility written in pure Python that scans your installed `/Applications` and developer CLI toolchains against **Homebrew Casks**, **Mac App Store (`mas`)**, **Sparkle (`SUFeedURL`) & `electron-updater` (`app-update.yml`) feeds**, **Homebrew Formulae**, **NPM Global**, **Python `uv` & `pipx`**, and **25+ AI & Vibe-Coding CLI release channels**.
+**App Mechanic** checks macOS apps in `/Applications` and its immediate subfolders for updates. The dashboard combines Homebrew Casks, Mac App Store results and built-in update feeds. Pro also checks developer tools and CLI packages.
 
 🌐 **Official Website & Live Interactive Simulator:** [https://appmechanic.dev](https://appmechanic.dev) (companion repo: [`liederdigital/appmechanic.dev`](https://github.com/liederdigital/appmechanic.dev))  
 ⚡ **Get App Mechanic Pro (\$12 once, no subscription):** [https://store.liederdigital.com/l/appmechanic](https://store.liederdigital.com/l/appmechanic)
@@ -14,15 +14,15 @@ It serves a glassmorphic dark-mode dashboard directly on `http://localhost:8000`
 ## Features
 
 ### Free Starter Tier
-- **5 Free Full macOS GUI Scans:** Scans `/Applications` against Homebrew Casks and the Mac App Store (`mas`).
-- **Smart Auto-Updater Filtering:** Recognizes self-updating apps (Cursor, VS Code, Obsidian, Slack, Discord, Claude, ChatGPT, Spotify, Figma, etc.) and filters out unstable `beta`, `nightly`, and `canary` casks.
+- **Five free GUI scans** include the automatic scan at launch and each manual refresh. Reopening the same running instance uses its existing scan.
+- **Catalog matching** prefers stable casks and accounts for selected self-updating apps and staged rollouts.
+- **Not verified** identifies checks such as unavailable App Store results, failed package lookups and updates with uncertain rollout eligibility. These rows are excluded from the health score.
 - **10-Scan Local History Log:** Tracks your overall system health percentage over time in `~/Library/Application Support/AppMechanic/history.json`.
 - **macOS System Update Detection:** Inspects `com.apple.SoftwareUpdate.plist` and displays a header badge when a macOS update is waiting.
 
 ### App Mechanic Pro (`$12` One-Time License via Gumroad)
 - **Unlimited System Scans** anytime.
-- **🤖 25+ AI & Vibe-Coding CLI Scanner (Pro Exclusive):** Detects and checks installed versions against official release channels for:
-  - **Claude Code** (`claude`), **Grok Build** (`grok`), **Meta Muse** (`muse`), **Mistral Vibe** (`vibe`), **OpenAI Codex** (`codex`), **Google Gemini CLI** (`gemini`), **Moonshot Kimi** (`kimi`), **Herdr** (`herdr`), **Hermes Agent** (`hermes`), **OpenClaw** (`openclaw`), **Sourcegraph Amp** (`amp`), **OpenCode** (`opencode`), **Alibaba Qwen Code** (`qwen`), **Cline** (`cline`), **Kilo Code** (`kilo`), **Pi Coding Agent** (`pi`), **GitHub Copilot CLI** (`copilot`), **Aider** (`aider`), **Letta** (`letta`), **OpenHands** (`openhands`), **Block Goose** (`goose`), **Mercury CLI** (`mercury`), **Basecamp CLI** (`basecamp`), and **Antigravity CLI** (`agy`).
+- **AI and developer CLIs** include Claude Code, Codex, Gemini CLI, Grok, OpenCode, GitHub Copilot and others. Some tools report only their installed version.
 - **🛠️ Developer Package Manager & Shell Scanner (Pro Exclusive):** Scans **Homebrew Formulae** (`brew leaves`), **macOS Legacy `/bin/bash`** (detects Apple's frozen 2007 `3.2.57` `/bin/bash` when Homebrew `bash` `5.x` is not installed, with 1-click `brew install bash` and sticky ignore support), **NPM Global** (`npm outdated -g`), **Python `uv` tools** (`uv tool list`), and **Pipx** (`pipx list`).
 - **⬆️ 1-Click Terminal CLI Upgrades & 🚀 1-Click App Launch:** Dispatches AppleScript to macOS Terminal to run the exact native upgrade command (`claude update`, `grok update`, `MUSE_SYNC_UPDATE=1 muse --version`, `codex update`, `herdr update`, `basecamp upgrade`, `brew upgrade`, `brew install bash`, `uv tool upgrade`, `npm install -g`, etc.) or opens outdated Mac App Store apps directly to their `macappstore://` page.
 - **🚫 Ignore Releases & 🚩 Flag False Alarms:** Skip specific point updates (`ignored_releases.json`) or flag catalog mismatches (`false_alarms.json`) as green/healthy with a 1-click GitHub Issue / Email diagnostic reporter.
@@ -35,10 +35,10 @@ App Mechanic verifies installed GUI and CLI versions across the following channe
 - **Homebrew Casks (`formulae.brew.sh`):** Includes standard `.app` casks, `target`-renamed installers, and `.pkg` / `installer` suites (such as Microsoft Office, Zoom, Cloudflare WARP, Tailscale, Adobe Acrobat Pro, Google Drive, DisplayLink, Karabiner-Elements, Logitech Options+ / G HUB / Logi Tune, and MAMP).
 - **Mac App Store (`mas`):** Includes native macOS App Store bundles (`Contents/_MASReceipt`) and Apple Silicon iOS/iPadOS App Store Wrapper bundles (`WrappedBundle/Info.plist` & `Wrapper/iTunesMetadata.plist`).
 - **Built-In App Feeds:** Automatically checks **Sparkle Appcast XML feeds** (`SUFeedURL` in `Info.plist`), **`electron-updater` manifests** (`Contents/Resources/app-update.yml` generic `latest-mac.yml` and GitHub Releases providers), **Moth Software Kaju feeds**, **MediaHuman XML feeds**, and **NousResearch Git**.
-- **AI & Developer CLI Toolchains:** Homebrew Formulae, macOS `/bin/bash`, NPM Global, Python `uv` & `pipx`, and 25+ AI coding agents.
+- **AI & Developer CLI Toolchains:** Homebrew Formulae, macOS `/bin/bash`, NPM Global, Python `uv` & `pipx`, and AI coding tools.
 
 ### Self-Managed & Ecosystem Apps
-To keep your dashboard clutter-free so you can always reach a clean **100% green (`0 Outdated`)** state, apps managed by closed external updaters are shown as healthy with a descriptive `?` source tooltip:
+The dashboard counts self-managed apps as healthy and shows their update source in the `?` tooltip. Check those apps directly when a vendor controls update availability.
 - **Adobe Creative Cloud Suite** (*Photoshop, Illustrator, InDesign, Lightroom Classic, Bridge, Premiere Rush*): Managed exclusively inside the proprietary **Adobe Creative Cloud Desktop** daemon (except *Adobe Acrobat Pro*, which is checked automatically).
 - **macOS Built-In & Companion Apps** (*Safari, Google Drive shortcut stubs, Python IDLE, Automator apps*): Managed by macOS **System Settings ➔ General ➔ Software Update** (which App Mechanic surfaces in the top header badge) or by their parent application.
 - **Closed-Feed Standalone Apps**: Apps that require an authenticated in-app license session to check for updates (such as *Hindenburg PRO*, *Sitebulb*, or *Muse Hub*) display `Self-Managed (Check in-app for updates)` in their source tooltip and provide a 1-click **🚀 Launch** button.
@@ -46,13 +46,33 @@ To keep your dashboard clutter-free so you can always reach a clean **100% green
 ---
 
 ## Prerequisites & Dependencies
-App Mechanic uses only the Python standard library (`0` third-party Python packages required). To scan standard GUI apps and Mac App Store apps accurately, install:
+The packaged Mac app includes its Python runtime and the PyObjC bindings for the menu bar. Running the scanner and browser dashboard from source requires only the Python standard library. Install `pyobjc-framework-Cocoa` to enable the native menu bar and Finder reopen support when running from source.
 
-1. **Homebrew**: Used to check the latest versions of standard macOS apps and CLI formulae. Install from [brew.sh](https://brew.sh).
-2. **`mas` (Mac App Store CLI)**: Used to check the latest versions of App Store apps. Install via Homebrew:
-   ```bash
-   brew install mas
-   ```
+The scanner downloads the Homebrew Cask catalog directly. The local [Homebrew](https://brew.sh) command identifies installed casks and checks CLI formulae. Install [mas](https://github.com/mas-cli/mas) with `brew install mas` for App Store checks. Other CLI checks depend on the corresponding tools being installed.
+
+## Run from source
+
+On macOS, run `python3 app_mechanic.py` to start a scan and open the dashboard at `http://localhost:8000`. Use `--help` or `--version` for information without scanning. Quit from the dashboard or press Control-C in the terminal.
+
+## Development checks
+
+The tests use temporary state and mocked commands and services. CI runs them on Linux with Python 3.11 and 3.14. From the repository root, run
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements-dev.txt
+bash -n build.sh
+python -m compileall -q app_mechanic.py setup.py tests
+python -m ruff check --select E4,E7,E9,F app_mechanic.py setup.py tests
+python -m pytest -q
+```
+
+## Build on macOS
+
+Use a separate clean virtual environment for packaging. Install `requirements-build.txt` with `python -m pip install -r requirements-build.txt`, then run `python setup.py py2app` to build `dist/App Mechanic.app` locally.
+
+For a distribution build, use the project’s `.venv` with those build dependencies and the Xcode command-line tools. Set `CODESIGN_IDENTITY` to the local Developer ID Application identity. Create a Keychain profile interactively with `xcrun notarytool store-credentials` and set `NOTARY_PROFILE` to its name. Running `./build.sh` clears `build/` and `dist/`, rebuilds the app, signs it, submits it to Apple for notarization, staples the ticket and creates the release ZIP. Keep credentials out of the repository.
 
 ---
 

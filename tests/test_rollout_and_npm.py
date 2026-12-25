@@ -204,13 +204,13 @@ class NpmNodeEngineTests(unittest.TestCase):
     def test_clean_subprocess_env_strips_py2app_python_vars(self):
         cleaned = clean_subprocess_env({
             "PATH": "/usr/bin:/bin",
-            "HOME": "/Users/tester",
+            "HOME": "/example/home",
             "PYTHONPATH": "/Applications/App Mechanic.app/Contents/Resources/lib/python3.14",
             "PYTHONHOME": "/Applications/App Mechanic.app/Contents/Resources",
             "RESOURCEPATH": "/Applications/App Mechanic.app/Contents/Resources",
         })
         self.assertEqual(cleaned["PATH"], "/usr/bin:/bin")
-        self.assertEqual(cleaned["HOME"], "/Users/tester")
+        self.assertEqual(cleaned["HOME"], "/example/home")
         self.assertNotIn("PYTHONPATH", cleaned)
         self.assertNotIn("PYTHONHOME", cleaned)
         self.assertNotIn("RESOURCEPATH", cleaned)

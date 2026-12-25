@@ -1,24 +1,28 @@
 #!/usr/bin/env python3
-import os
-import sys
-import json
+import argparse
+import errno
+import glob as _glob
 import hashlib
+import http.client
+import json
+import os
+import platform
 import plistlib
 import re
-import subprocess
-import urllib.request
-import webbrowser
-import socket
-import platform
-from datetime import datetime
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import shlex
 import socketserver
-import threading
 import ssl
+import subprocess
+import sys
+import tempfile
+import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler
 
-# Ensure Homebrew, ~/.local/bin, and keg-only / version-managed Node bins are in the PATH for bundled apps
-import glob as _glob
 
 def _discover_extra_bin_dirs():
     dirs = [
@@ -90,14 +94,17 @@ def wrap_cli_cmd_with_node_path(cmd):
     if not node_dirs:
         return cmd
     path_prefix = ":".join(node_dirs)
-    return f'export PATH="{path_prefix}:$PATH"; {cmd}'
+    return f'export PATH={shlex.quote(path_prefix)}:"$PATH"; {cmd}'
 
 # Global cache of the last scan data
 cached_scan_data = []
 last_scan_time = ""
 is_scanning = False
+scan_limit_reached = False
+scan_failed = False
 scan_lock = threading.Lock()
 
+APPLICATIONS_DIR = "/Applications"
 HISTORY_DIR = os.path.expanduser("~/Library/Application Support/AppMechanic")
 APP_VERSION = "0.6.11"
 HISTORY_FILE = os.path.join(HISTORY_DIR, "history.json")
@@ -113,7 +120,7 @@ def is_pro_unlocked():
         if not isinstance(data, dict) or data.get("valid") is not True:
             return False
         key = data.get("key")
-        if not isinstance(key, str) or not key:
+        if not isinstance(key, str) or not key.strip():
             return False
         # Older builds persisted a development override in the same format as purchases.
         return hashlib.sha256(key.encode()).hexdigest() != RETIRED_DEVELOPMENT_KEY_HASH
@@ -122,49 +129,49 @@ def is_pro_unlocked():
 
 USAGE_FILE = os.path.join(HISTORY_DIR, "usage.json")
 
-def check_and_increment_scan_usage():
-    # Returns True if they are allowed to scan, False if limit reached
-    if is_pro_unlocked():
-        return True
-        
-    usage = {"scan_count": 0}
-    if os.path.exists(USAGE_FILE):
-        try:
-            with open(USAGE_FILE, 'r') as f:
-                usage = json.load(f)
-        except:
-            pass
-            
-    if usage.get("scan_count", 0) >= 5:
-        return False
-        
-    usage["scan_count"] = usage.get("scan_count", 0) + 1
+def read_local_json(path, default):
     try:
-        with open(USAGE_FILE, 'w') as f:
-            json.dump(usage, f)
-    except:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, type(default)):
+            return data
+    except (FileNotFoundError, ValueError):
         pass
-    return True
+    return default
+
+
+def write_local_json(path, data):
+    """Replace local state atomically and keep new files private to the user."""
+    directory = os.path.dirname(path)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    temp = tempfile.NamedTemporaryFile("w", dir=directory, delete=False, encoding="utf-8")
+    try:
+        with temp:
+            json.dump(data, temp)
+        os.replace(temp.name, path)
+    finally:
+        if os.path.exists(temp.name):
+            os.unlink(temp.name)
+
+
+def free_scan_count():
+    count = read_local_json(USAGE_FILE, {}).get("scan_count")
+    return count if type(count) is int and count >= 0 else 0
+
+
 def load_history():
-    if os.path.exists(HISTORY_FILE):
-        try:
-            with open(HISTORY_FILE, 'r') as f:
-                data = json.load(f)
-                return data[-10:] if isinstance(data, list) else []
-        except:
-            pass
-    return []
+    try:
+        return [entry for entry in read_local_json(HISTORY_FILE, []) if isinstance(entry, dict)][-10:]
+    except OSError:
+        return []
+
 
 def save_history(entry):
-    os.makedirs(HISTORY_DIR, exist_ok=True)
-    history = load_history()
-    history.append(entry)
-    history = history[-10:]
     try:
-        with open(HISTORY_FILE, 'w') as f:
-            json.dump(history, f)
-    except Exception as e:
-        print(f"Failed to save history: {e}")
+        write_local_json(HISTORY_FILE, load_history()[-9:] + [entry])
+    except OSError:
+        print("Warning: Could not save scan history.")
+
 
 def catalog_tls_context():
     context = ssl.create_default_context()
@@ -182,7 +189,10 @@ def fetch_brew_casks():
     
     try:
         with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
-            return json.loads(resp.read().decode())
+            casks = json.load(resp)
+            if isinstance(casks, list):
+                return casks
+            return []
     except Exception as e:
         print(f"Warning: Could not fetch Homebrew Cask database: {e}")
         return []
@@ -200,6 +210,8 @@ def get_mas_outdated():
                 if not match:
                     return None
                 app_id, name, inst_v, late_v = match.groups()
+                if app_id == "0":
+                    continue
                 outdated[name.lower()] = {
                     "installed": inst_v,
                     "latest": late_v,
@@ -313,7 +325,7 @@ def _match_semver_comparator(ver, token):
     if op == "^":
         if major > 0:
             upper = (major + 1, 0, 0)
-        elif minor is not None and minor > 0:
+        elif minor is not None and (minor > 0 or patch is None):
             upper = (0, minor + 1, 0)
         elif patch is not None:
             upper = (0, 0, patch + 1)
@@ -416,7 +428,7 @@ def different_same_day_build(name, bundle_id, installed, catalog):
     )
 
 def parse_version(v):
-    if not v:
+    if not isinstance(v, str) or len(v) > 512:
         return []
     s = v.strip()
     m = re.search(r'^\d+(\.\d+)+', s)
@@ -500,10 +512,25 @@ def get_installed_casks():
     try:
         res = subprocess.run(["brew", "list", "--cask"], capture_output=True, text=True, timeout=10)
         if res.returncode == 0:
-            return set(res.stdout.strip().split('\n'))
+            return set(res.stdout.split())
     except Exception:
         pass
     return set()
+
+
+def command_json(args, timeout, *, env=None, exit_codes=(0,)):
+    """An empty result is distinct from a failed or malformed command."""
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, timeout=timeout,
+                                env=clean_subprocess_env(env))
+        if result.returncode in exit_codes:
+            data = json.loads(result.stdout)
+            if isinstance(data, dict) and "error" not in data:
+                return data
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return None
+
 
 def get_npm_tools():
     print("Checking NPM tools...")
@@ -532,46 +559,39 @@ def get_npm_tools():
             continue
         checked_bins.add(real_bin)
         try:
-            npm_env = os.environ.copy()
+            npm_env = clean_subprocess_env()
             if npm_bin != "npm":
                 bin_dir = os.path.dirname(npm_bin)
                 if bin_dir:
                     npm_env["PATH"] = bin_dir + os.pathsep + npm_env.get("PATH", "")
-            ls_res = subprocess.run([npm_bin, "ls", "-g", "--depth=0", "--json"], capture_output=True, text=True, timeout=15, env=npm_env)
-            outdated_res = subprocess.run([npm_bin, "outdated", "-g", "--json"], capture_output=True, text=True, timeout=15, env=npm_env)
-            active_node_ver = get_node_version_for_npm(npm_bin, env=npm_env)
-            
-            installed = {}
-            if ls_res.returncode in [0, 1]:
-                try:
-                    ls_data = json.loads(ls_res.stdout)
-                    dependencies = ls_data.get("dependencies", {})
-                    for name, info in dependencies.items():
-                        installed[name] = info.get("version", "Unknown")
-                except:
-                    pass
-                    
-            outdated = {}
-            if outdated_res.returncode in [0, 1]:
-                try:
-                    outdated_data = json.loads(outdated_res.stdout)
-                    for name, info in outdated_data.items():
-                        outdated[name] = info
-                except:
-                    pass
-                    
-            for name, version in installed.items():
+            listing = command_json([npm_bin, "ls", "-g", "--depth=0", "--json"], 15,
+                                   env=npm_env, exit_codes=(0, 1))
+            if not listing or not isinstance(listing.get("dependencies"), dict):
+                continue
+            # npm uses exit 1 both for available updates and for some errors.
+            outdated = command_json([npm_bin, "outdated", "-g", "--json"], 15,
+                                    env=npm_env, exit_codes=(0, 1))
+            active_node_ver = get_node_version_for_npm(npm_bin, env=npm_env) if outdated else ""
+            for name, info in listing["dependencies"].items():
+                if not isinstance(info, dict):
+                    continue
+                version = info.get("version")
+                if not isinstance(version, str) or not version:
+                    version = "Unknown"
                 if name in ("npm", "corepack") or name in seen:
                     continue
                 seen.add(name)
                 latest = version
                 status = "up_to_date"
                 source = "NPM Global"
-                if name in outdated:
-                    candidate_latest = outdated[name].get("latest", version)
-                    p_inst = parse_version(version)
-                    p_late = parse_version(candidate_latest)
-                    if candidate_latest != version and (not p_inst or not p_late or p_late > p_inst):
+                candidate = outdated.get(name) if outdated else None
+                candidate_latest = candidate.get("latest") if isinstance(candidate, dict) else None
+                if outdated is None or not parse_version(version):
+                    latest, status = "Unknown", "unchecked"
+                elif name in outdated:
+                    if not parse_version(candidate_latest):
+                        latest, status = "Unknown", "unchecked"
+                    elif version_is_newer(version, candidate_latest):
                         latest = candidate_latest
                         node_engine = get_npm_package_node_engine(npm_bin, name, latest, env=npm_env) if active_node_ver else ""
                         if node_engine and not satisfies_node_engine(active_node_ver, node_engine):
@@ -596,46 +616,87 @@ def get_npm_tools():
             print(f"Warning: Failed checking NPM ({npm_bin}): {e}")
     return tools
 
+
+def version_is_newer(inst_str, late_str):
+    if not inst_str or not late_str or inst_str == late_str:
+        return False
+    p_inst, p_late = parse_version(inst_str), parse_version(late_str)
+    if p_inst and p_late:
+        max_len = max(len(p_inst), len(p_late))
+        p_inst.extend([0] * (max_len - len(p_inst)))
+        p_late.extend([0] * (max_len - len(p_late)))
+        return p_late > p_inst
+    return late_str != inst_str
+
+
+def registry_version(kind, target, installed, context):
+    """Return a display version and status without treating failed checks as current."""
+    if not parse_version(installed):
+        return "Unknown", "unchecked"
+    if kind == "npm":
+        url = f"https://registry.npmjs.org/{target}/latest"
+    elif kind == "pypi":
+        url = f"https://pypi.org/pypi/{target}/json"
+    elif kind == "github":
+        url = f"https://api.github.com/repos/{target}/releases/latest"
+    elif kind == "muse":
+        url = "https://api.meta.ai/muse-code/channels/muse-stable"
+    elif kind == "herdr":
+        url = "https://herdr.dev/latest.json"
+    else:
+        return "Unknown", "unchecked"
+    try:
+        agent = "muse-code/launcher-3" if kind == "muse" else "AppMechanic-macOS"
+        req = urllib.request.Request(url, headers={"User-Agent": agent})
+        with urllib.request.urlopen(req, timeout=5, context=context) as response:
+            data = json.load(response)
+        if kind == "pypi":
+            latest = data["info"]["version"]
+        elif kind == "github":
+            latest = data["tag_name"].lstrip("vV")
+        else:
+            latest = data["version"]
+        if parse_version(latest):
+            return latest, "outdated" if version_is_newer(installed, latest) else "up_to_date"
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, http.client.HTTPException):
+        pass
+    return "Unknown", "unchecked"
+
+
+def python_tool(name, version, method, context):
+    latest, status = registry_version("pypi", name, version, context)
+    return {
+        "name": name,
+        "installed": version,
+        "latest": latest,
+        "status": status,
+        "source": "uv tool (PyPI)" if method == "uv" else "Pipx",
+        "install_method": method,
+        "homepage": f"https://pypi.org/project/{name}/",
+        "type": "cli",
+    }
+
+
 def get_uv_tools():
     print("Checking Python (uv) tools...")
-    tools = []
     uv_bin = os.path.expanduser("~/.local/bin/uv")
     if not os.path.exists(uv_bin):
         uv_bin = "uv"
     try:
-        ls_res = subprocess.run([uv_bin, "tool", "list"], capture_output=True, text=True, timeout=15)
-        if ls_res.returncode == 0:
-            ctx = catalog_tls_context()
-            for line in ls_res.stdout.splitlines():
-                m = re.match(r'^([a-zA-Z0-9_\-\.]+)\s+v?([0-9][^\s]*)$', line.strip())
-                if m:
-                    name, installed_ver = m.groups()
-                    latest_ver = installed_ver
-                    status = "up_to_date"
-                    try:
-                        req = urllib.request.Request(f"https://pypi.org/pypi/{name}/json", headers={"User-Agent": "Mozilla/5.0"})
-                        with urllib.request.urlopen(req, timeout=4, context=ctx) as response:
-                            pypi_data = json.loads(response.read().decode('utf-8'))
-                            latest_ver = pypi_data.get("info", {}).get("version", installed_ver)
-                            if latest_ver != installed_ver:
-                                status = "outdated"
-                    except Exception:
-                        pass
-                    tools.append({
-                        "name": name,
-                        "installed": installed_ver,
-                        "latest": latest_ver,
-                        "status": status,
-                        "source": "uv tool (PyPI)",
-                        "install_method": "uv",
-                        "homepage": f"https://pypi.org/project/{name}/",
-                        "type": "cli"
-                    })
-    except FileNotFoundError:
-        pass
-    except Exception as e:
-        print(f"Warning: Failed checking uv tools: {e}")
+        result = subprocess.run([uv_bin, "tool", "list"], capture_output=True, text=True,
+                                timeout=15, env=clean_subprocess_env())
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return []
+    if result.returncode != 0:
+        return []
+    context = catalog_tls_context()
+    tools = []
+    for line in result.stdout.splitlines():
+        match = re.fullmatch(r"([a-zA-Z0-9_.-]+)\s+v?([0-9]\S*)", line.strip())
+        if match:
+            tools.append(python_tool(*match.groups(), "uv", context))
     return tools
+
 
 def get_ai_cli_tools():
     print("Checking AI & Vibe-Coding CLI tools...")
@@ -643,17 +704,6 @@ def get_ai_cli_tools():
     seen_bins = set()
     ctx = catalog_tls_context()
     local_bin = os.path.expanduser("~/.local/bin")
-
-    def version_is_newer(inst_str, late_str):
-        if not inst_str or not late_str or inst_str == late_str:
-            return False
-        p_inst, p_late = parse_version(inst_str), parse_version(late_str)
-        if p_inst and p_late:
-            max_len = max(len(p_inst), len(p_late))
-            p_inst.extend([0] * (max_len - len(p_inst)))
-            p_late.extend([0] * (max_len - len(p_late)))
-            return p_late > p_inst
-        return late_str != inst_str
 
     # 1. Grok Build / CLI (`grok`) — uses native `grok update --check --json`
     _, grok_bin = find_cli_bin("grok")
@@ -665,7 +715,10 @@ def get_ai_cli_tools():
                 gdata = json.loads(res.stdout.strip())
                 inst_v = gdata.get("currentVersion", "Unknown")
                 late_v = gdata.get("latestVersion", inst_v)
-                status = "outdated" if gdata.get("updateAvailable") else "up_to_date"
+                if not isinstance(gdata.get("updateAvailable"), bool):
+                    late_v, status = "Unknown", "unchecked"
+                else:
+                    status = "outdated" if gdata["updateAvailable"] else "up_to_date"
                 tools.append({
                     "name": "Grok Build / CLI (grok)",
                     "installed": inst_v,
@@ -688,17 +741,7 @@ def get_ai_cli_tools():
         try:
             with open(muse_ver_file, "r") as f:
                 inst_v = f.read().strip()
-            late_v = inst_v
-            status = "up_to_date"
-            try:
-                req = urllib.request.Request("https://api.meta.ai/muse-code/channels/muse-stable", headers={"User-Agent": "muse-code/launcher-3"})
-                with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
-                    mdata = json.loads(resp.read().decode())
-                    late_v = mdata.get("version", inst_v)
-                    if late_v != inst_v:
-                        status = "outdated"
-            except Exception:
-                pass
+            late_v, status = registry_version("muse", "", inst_v, ctx)
             tools.append({
                 "name": "Meta Muse (muse)",
                 "installed": inst_v,
@@ -721,17 +764,7 @@ def get_ai_cli_tools():
             res = subprocess.run([herdr_bin, "--version"], capture_output=True, text=True, timeout=5)
             m = re.search(r'(\d+\.\d+\.\d+)', res.stdout)
             inst_v = m.group(1) if m else "Installed"
-            late_v = inst_v
-            status = "up_to_date"
-            try:
-                req = urllib.request.Request("https://herdr.dev/latest.json", headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
-                    hdata = json.loads(resp.read().decode())
-                    late_v = hdata.get("version", inst_v)
-                    if version_is_newer(inst_v, late_v):
-                        status = "outdated"
-            except Exception:
-                pass
+            late_v, status = registry_version("herdr", "", inst_v, ctx)
             tools.append({
                 "name": "Herdr Agent Workspace (herdr)",
                 "installed": inst_v,
@@ -751,11 +784,13 @@ def get_ai_cli_tools():
     if hermes_bin:
         seen_bins.add("hermes")
         try:
-            res = subprocess.run([hermes_bin, "--version"], capture_output=True, text=True, timeout=8)
+            res = subprocess.run([hermes_bin, "--version"], capture_output=True, text=True, timeout=8, env=clean_subprocess_env())
             out = res.stdout.strip()
             m = re.search(r'v(\d+\.\d+\.\d+)', out)
             inst_v = m.group(1) if m else "Installed"
-            if "Update available" in out:
+            if res.returncode != 0 or not out:
+                late_v, status = "Unknown", "unchecked"
+            elif "Update available" in out:
                 late_v = "Update Available"
                 status = "outdated"
             else:
@@ -810,16 +845,7 @@ def get_ai_cli_tools():
                 m = re.search(r'(\d+\.\d+\.\d+(?:\.\d+)?)', res.stdout)
                 if m:
                     inst_v = m.group(1)
-            late_v = inst_v
-            status = "up_to_date"
-            try:
-                req = urllib.request.Request("https://registry.npmjs.org/openclaw/latest", headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
-                    late_v = json.loads(resp.read().decode()).get("version", inst_v)
-                    if inst_v != "Installed" and version_is_newer(inst_v, late_v):
-                        status = "outdated"
-            except Exception:
-                pass
+            late_v, status = registry_version("npm", "openclaw", inst_v, ctx)
             tools.append({
                 "name": "OpenClaw Gateway (openclaw)",
                 "installed": inst_v,
@@ -844,8 +870,8 @@ def get_ai_cli_tools():
             tools.append({
                 "name": "Antigravity CLI (agy)",
                 "installed": inst_v,
-                "latest": inst_v,
-                "status": "up_to_date",
+                "latest": "Unknown",
+                "status": "unchecked",
                 "source": "Antigravity Bundle",
                 "install_method": "AI CLI",
                 "update_cmd": "open -a Antigravity",
@@ -1073,8 +1099,9 @@ def get_ai_cli_tools():
             continue
         seen_bins.add(matched_name)
         try:
-            res = subprocess.run([bin_path, "--version"], capture_output=True, text=True, timeout=5)
-            out = (res.stdout + " " + res.stderr).strip()
+            res = subprocess.run([bin_path, "--version"], capture_output=True, text=True,
+                                 timeout=5, env=clean_subprocess_env())
+            out = (res.stdout + " " + res.stderr).strip() if res.returncode == 0 else ""
             m = re.search(r'(\d+\.\d+\.\d+(?:-[A-Za-z0-9\._]+)?)', out)
             inst_v = m.group(1) if m else None
             # For npm-managed CLIs, also check installed package.json across Node prefixes
@@ -1085,38 +1112,7 @@ def get_ai_cli_tools():
                     inst_v = pkg_v
             if not inst_v:
                 continue
-            late_v = inst_v
-            status = "up_to_date"
-
-            if entry["kind"] == "npm":
-                try:
-                    req = urllib.request.Request(f"https://registry.npmjs.org/{entry['target']}/latest", headers={"User-Agent": "Mozilla/5.0"})
-                    with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
-                        late_v = json.loads(resp.read().decode()).get("version", inst_v)
-                        if version_is_newer(inst_v, late_v):
-                            status = "outdated"
-                except Exception:
-                    pass
-            elif entry["kind"] == "pypi":
-                try:
-                    req = urllib.request.Request(f"https://pypi.org/pypi/{entry['target']}/json", headers={"User-Agent": "Mozilla/5.0"})
-                    with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
-                        late_v = json.loads(resp.read().decode()).get("info", {}).get("version", inst_v)
-                        if version_is_newer(inst_v, late_v):
-                            status = "outdated"
-                except Exception:
-                    pass
-            elif entry["kind"] == "github":
-                try:
-                    req = urllib.request.Request(f"https://api.github.com/repos/{entry['target']}/releases/latest", headers={"User-Agent": "Mozilla/5.0"})
-                    with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
-                        tag = json.loads(resp.read().decode()).get("tag_name", "")
-                        if tag:
-                            late_v = tag.lstrip("v")
-                            if version_is_newer(inst_v, late_v):
-                                status = "outdated"
-                except Exception:
-                    pass
+            late_v, status = registry_version(entry["kind"], entry["target"], inst_v, ctx)
 
             tools.append({
                 "name": entry["display"],
@@ -1136,98 +1132,78 @@ def get_ai_cli_tools():
 
 def get_pipx_tools():
     print("Checking Python (pipx) tools...")
+    listing = command_json(["pipx", "list", "--json"], 15)
+    if not listing or not isinstance(listing.get("venvs"), dict):
+        return []
+    context = catalog_tls_context()
     tools = []
-    try:
-        ls_res = subprocess.run(["pipx", "list", "--json"], capture_output=True, text=True, timeout=15)
-        if ls_res.returncode == 0:
-            ls_data = json.loads(ls_res.stdout)
-            venvs = ls_data.get("venvs", {})
-            for name, info in venvs.items():
-                version = info.get("metadata", {}).get("main_package", {}).get("package_version", "Unknown")
-                tools.append({
-                    "name": name,
-                    "installed": version,
-                    "latest": version,
-                    "status": "up_to_date",
-                    "source": "Pipx",
-                    "install_method": "Pipx",
-                    "homepage": f"https://pypi.org/project/{name}/",
-                    "type": "cli"
-                })
-            
-            import urllib.request
-            for tool in tools:
-                try:
-                    req = urllib.request.Request(f"https://pypi.org/pypi/{tool['name']}/json")
-                    with urllib.request.urlopen(req, timeout=3) as response:
-                        pypi_data = json.loads(response.read().decode('utf-8'))
-                        latest = pypi_data.get("info", {}).get("version", tool['installed'])
-                        tool['latest'] = latest
-                        if latest != tool['installed']:
-                            tool['status'] = "outdated"
-                except:
-                    pass
-    except FileNotFoundError:
-        print("pipx not found, skipping...")
-    except Exception as e:
-        print(f"Warning: Failed checking pipx: {e}")
+    for name, info in listing["venvs"].items():
+        try:
+            version = info["metadata"]["main_package"]["package_version"]
+        except (TypeError, KeyError):
+            continue
+        if isinstance(version, str):
+            tools.append(python_tool(name, version, "Pipx", context))
     return tools
+
+
+def brew_formula_map(args):
+    data = command_json(["brew", *args], 30)
+    if not data or not isinstance(data.get("formulae"), list):
+        return None
+    result = {}
+    for formula in data["formulae"]:
+        if not isinstance(formula, dict) or not isinstance(formula.get("name"), str):
+            return None
+        result[formula["name"]] = formula
+    return result
+
 
 def get_brew_formulae():
     print("Checking Homebrew Formulae (CLI)...")
-    tools = []
     try:
-        leaves_res = subprocess.run(["brew", "leaves"], capture_output=True, text=True, timeout=15)
-        if leaves_res.returncode != 0:
-            return tools
-        leaves = set(leaves_res.stdout.strip().split('\n'))
-        
-        info_res = subprocess.run(["brew", "info", "--json=v2", "--installed"], capture_output=True, text=True, timeout=30)
-        outdated_res = subprocess.run(["brew", "outdated", "--formula", "--json"], capture_output=True, text=True, timeout=30)
-        
-        installed_info = {}
-        if info_res.returncode == 0:
-            info_data = json.loads(info_res.stdout)
-            for f in info_data.get("formulae", []):
-                installed_info[f["name"]] = f
-                
-        # Always surface Homebrew `bash` if installed (even if installed as a dependency rather than a top-level leaf)
-        if "bash" in installed_info:
-            leaves.add("bash")
-                
-        outdated_info = {}
-        if outdated_res.returncode == 0:
-            outdated_data = json.loads(outdated_res.stdout)
-            for f in outdated_data.get("formulae", []):
-                outdated_info[f["name"]] = f
-                
-        for name in leaves:
-            if not name: continue
-            info = installed_info.get(name, {})
-            installed_ver = info.get("installed", [{}])[0].get("version", "Unknown") if info.get("installed") else "Unknown"
-            
-            latest_ver = installed_ver
-            status = "up_to_date"
-            
-            if name in outdated_info:
-                latest_ver = outdated_info[name].get("current_version", installed_ver)
-                status = "outdated"
-                
-            tools.append({
-                "name": name,
-                "installed": installed_ver,
-                "latest": latest_ver,
-                "status": status,
-                "source": "Homebrew Formula",
-                "install_method": "Homebrew CLI",
-                "homepage": info.get("homepage", ""),
-                "type": "cli"
-            })
-    except FileNotFoundError:
-        print("brew not found, skipping...")
-    except Exception as e:
-        print(f"Warning: Failed checking Homebrew Formulae: {e}")
+        result = subprocess.run(["brew", "leaves"], capture_output=True, text=True,
+                                timeout=15, env=clean_subprocess_env())
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return []
+    if result.returncode != 0:
+        return []
+    leaves = set(result.stdout.split())
+    installed = brew_formula_map(["info", "--json=v2", "--installed"]) or {}
+    outdated = brew_formula_map(["outdated", "--formula", "--json"])
+    if "bash" in installed:
+        leaves.add("bash")
+
+    tools = []
+    for name in sorted(leaves):
+        info = installed.get(name, {})
+        versions = info.get("installed")
+        version = versions[0].get("version") if (
+            isinstance(versions, list) and versions and isinstance(versions[0], dict)
+        ) else None
+        latest = "Unknown"
+        status = "unchecked"
+        if not isinstance(version, str) or not version:
+            version = "Unknown"
+        elif outdated is not None:
+            if name not in outdated:
+                latest, status = version, "up_to_date"
+            else:
+                candidate = outdated[name].get("current_version")
+                if isinstance(candidate, str) and candidate:
+                    latest, status = candidate, "outdated"
+        tools.append({
+            "name": name,
+            "installed": version,
+            "latest": latest,
+            "status": status,
+            "source": "Homebrew Formula",
+            "install_method": "Homebrew CLI",
+            "homepage": info.get("homepage", ""),
+            "type": "cli",
+        })
     return tools
+
 
 def fetch_brew_formula_latest(formula_name):
     """Fetch the latest stable version of a Homebrew formula from formulae.brew.sh."""
@@ -1254,8 +1230,10 @@ def check_macos_bash(existing_cli_names):
                 m = re.search(r"version\s+(\d+\.\d+(?:\.\d+)?)", res.stdout)
                 if m:
                     inst_ver = m.group(1)
-                    latest_ver = fetch_brew_formula_latest("bash") or inst_ver
-                    status = "outdated" if parse_version(latest_ver) > parse_version(inst_ver) else "up_to_date"
+                    latest_ver = fetch_brew_formula_latest("bash") or "Unknown"
+                    status = "unchecked"
+                    if parse_version(latest_ver):
+                        status = "outdated" if version_is_newer(inst_ver, latest_ver) else "up_to_date"
                     return [{
                         "name": "bash",
                         "installed": inst_ver,
@@ -1271,15 +1249,17 @@ def check_macos_bash(existing_cli_names):
         if os.path.exists("/bin/bash"):
             res = subprocess.run(["/bin/bash", "--version"], capture_output=True, text=True, timeout=5)
             m = re.search(r"version\s+(\d+\.\d+(?:\.\d+)?)", res.stdout)
-            installed_ver = m.group(1) if m else "3.2.57"
+            if res.returncode != 0 or not m:
+                return []
+            installed_ver = m.group(1)
             major_ver = int(installed_ver.split(".")[0]) if installed_ver and installed_ver[0].isdigit() else 3
             if major_ver < 4:
-                latest_ver = fetch_brew_formula_latest("bash") or "5.3"
+                latest_ver = fetch_brew_formula_latest("bash") or "Unknown"
                 return [{
                     "name": "bash",
                     "installed": f"{installed_ver} (macOS)",
                     "latest": latest_ver,
-                    "status": "outdated",
+                    "status": "outdated" if parse_version(latest_ver) else "unchecked",
                     "source": "macOS Legacy /bin/bash → Homebrew Formula",
                     "install_method": "Homebrew CLI",
                     "update_cmd": "brew install bash",
@@ -1303,7 +1283,7 @@ def check_app_mechanic_github_update(installed_ver):
             return tag
     except Exception:
         pass
-    return installed_ver
+    return "Unknown"
 
 def check_mothsoftware_kaju_update(installed_ver):
     """Fetch Moth Software's signed Kaju feed (UpdateInformation.json) for Mail Archiver X."""
@@ -1331,15 +1311,15 @@ def check_mothsoftware_kaju_update(installed_ver):
             return best_ver
     except Exception:
         pass
-    return installed_ver
+    return "Unknown"
 
 def check_sparkle_appcast_update(feed_url, installed_ver):
     """Check a Sparkle Appcast XML feed (SUFeedURL) and return the highest stable version string."""
-    if not feed_url or not feed_url.startswith("http"):
-        return installed_ver
-    req = urllib.request.Request(feed_url, headers={"User-Agent": "AppMechanic-macOS/1.0"})
-    ctx = catalog_tls_context()
+    if not feed_url or not feed_url.startswith(("https://", "http://")):
+        return "Unknown"
     try:
+        req = urllib.request.Request(feed_url, headers={"User-Agent": "AppMechanic-macOS/1.0"})
+        ctx = catalog_tls_context()
         with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
             xml = resp.read().decode("utf-8", "ignore")
         shorts = re.findall(r'sparkle:shortVersionString[=>"\s]+([0-9]+\.[0-9]+(?:\.[0-9]+)*)', xml)
@@ -1349,11 +1329,10 @@ def check_sparkle_appcast_update(feed_url, installed_ver):
             candidates = [v for v in vers if parse_version(v)]
         if candidates:
             best = max(candidates, key=parse_version)
-            if parse_version(best) >= parse_version(installed_ver):
-                return best
-    except Exception:
+            return best if parse_version(best) >= parse_version(installed_ver) else installed_ver
+    except (OSError, ValueError, http.client.HTTPException):
         pass
-    return installed_ver
+    return "Unknown"
 
 def check_4kdownload_appcast_update(feed_url):
     """Return the latest macOS version from a 4K Download multi-OS appcast XML feed, or None on failure."""
@@ -1484,40 +1463,39 @@ def resolve_obsidian_asar_version(short_ver):
     return best_ver
 
 def run_scan():
-    global cached_scan_data, last_scan_time, is_scanning
+    global is_scanning, scan_limit_reached, scan_failed
     with scan_lock:
         is_scanning = True
+        scan_limit_reached = scan_failed = False
         try:
-            return _run_scan_impl()
+            # Startup and manual scans share one allowance. Count only completed scans.
+            count = None if is_pro_unlocked() else free_scan_count()
+            scan_limit_reached = count is not None and count >= 5
+            if scan_limit_reached:
+                return None
+            data = _run_scan_impl()
+            if count is not None:
+                write_local_json(USAGE_FILE, {"scan_count": count + 1})
+            return data
+        except OSError:
+            scan_failed = True
+            print("Could not read applications or save local scan state.")
+            return None
         finally:
             is_scanning = False
+
 
 def _run_scan_impl():
     global cached_scan_data, last_scan_time
     print("Scanning installed applications...")
-    apps_dir = "/Applications"
+    apps_dir = APPLICATIONS_DIR
     casks = fetch_brew_casks()
     mas_outdated = get_mas_outdated()
     mas_installed = get_mas_installed()
     installed_casks = get_installed_casks()
     
-    ignored_file = os.path.join(HISTORY_DIR, "ignored_releases.json")
-    ignored_releases = {}
-    if os.path.exists(ignored_file):
-        try:
-            with open(ignored_file, 'r') as f:
-                ignored_releases = json.load(f)
-        except Exception:
-            pass
-
-    false_alarms_file = os.path.join(HISTORY_DIR, "false_alarms.json")
-    false_alarms = {}
-    if os.path.exists(false_alarms_file):
-        try:
-            with open(false_alarms_file, 'r') as f:
-                false_alarms = json.load(f)
-        except Exception:
-            pass
+    ignored_releases = read_local_json(os.path.join(HISTORY_DIR, "ignored_releases.json"), {})
+    false_alarms = read_local_json(os.path.join(HISTORY_DIR, "false_alarms.json"), {})
 
     def is_marked_false_alarm(app_name, installed_v):
         entry = false_alarms.get(app_name)
@@ -1534,7 +1512,7 @@ def _run_scan_impl():
     
     def is_unstable_cask(t):
         unstable_keywords = ['beta', 'nightly', 'dev', 'alpha', 'pre', 'rc', 'edge', 'insiders', 'canary', 'ptb']
-        return any(kw in t.lower() for kw in unstable_keywords)
+        return any(part in unstable_keywords for part in re.split(r"[-@_.]", t.lower()))
 
     def _register_app_key(app_key, token, version, homepage, overwrite_exact=True):
         app_key = app_key.lower()
@@ -1551,12 +1529,17 @@ def _run_scan_impl():
             app_to_latest[app_key] = (token, version, homepage)
 
     for cask in casks:
+        if not isinstance(cask, dict):
+            continue
         token = cask.get("token", "")
         version = cask.get("version", "")
         homepage = cask.get("homepage", "")
-        if token:
-            cask_by_token[token.lower()] = (token, version, homepage)
-        artifacts = cask.get("artifacts", [])
+        if not isinstance(token, str) or not token or not isinstance(version, str) or not version:
+            continue
+        cask_by_token[token.lower()] = (token, version, homepage)
+        artifacts = cask.get("artifacts")
+        if not isinstance(artifacts, list):
+            artifacts = []
         has_app_artifact = False
         for art in artifacts:
             if not isinstance(art, dict):
@@ -1576,7 +1559,8 @@ def _run_scan_impl():
         # For .pkg and installer casks that do not declare an `app` artifact, index their display names,
         # `/Applications/*.app` uninstall delete paths, and quit/signal CFBundleIdentifiers.
         if not has_app_artifact:
-            for cname in cask.get("name", []) or []:
+            names = cask.get("name")
+            for cname in names if isinstance(names, list) else []:
                 if isinstance(cname, str) and cname.strip():
                     ckey = cname.strip().lower()
                     if ckey not in name_to_cask or (is_unstable_cask(name_to_cask[ckey][0]) and not is_unstable_cask(token)):
@@ -1665,10 +1649,6 @@ def _run_scan_impl():
 
     report_data = []
     
-    if not os.path.exists(apps_dir):
-        print(f"Error: {apps_dir} directory not found.")
-        return []
-
     top_entries = sorted(os.listdir(apps_dir))
     top_app_names = {f.lower() for f in top_entries if f.endswith(".app") and not f.startswith(".")}
     app_bundles = []
@@ -1962,7 +1942,7 @@ def _run_scan_impl():
                 else:
                     status = "up_to_date"
             else:
-                status = "up_to_date"
+                status = "unchecked"
 
             report_data.append({
                 "name": display_name,
@@ -1981,7 +1961,7 @@ def _run_scan_impl():
             latest_ver = check_mothsoftware_kaju_update(installed_ver)
             p_inst = parse_version(installed_ver)
             p_late = parse_version(latest_ver)
-            status = "up_to_date"
+            status = "up_to_date" if p_inst and p_late else "unchecked"
             if p_inst and p_late:
                 max_len = max(len(p_inst), len(p_late))
                 p_inst.extend([0] * (max_len - len(p_inst)))
@@ -2009,7 +1989,7 @@ def _run_scan_impl():
             latest_ver = check_app_mechanic_github_update(installed_ver)
             p_inst = parse_version(installed_ver)
             p_late = parse_version(latest_ver)
-            status = "up_to_date"
+            status = "up_to_date" if p_inst and p_late else "unchecked"
             if p_inst and p_late:
                 max_len = max(len(p_inst), len(p_late))
                 p_inst.extend([0] * (max_len - len(p_inst)))
@@ -2052,6 +2032,8 @@ def _run_scan_impl():
                 latest_ver = check_sparkle_appcast_update(sparkle_feed_url, installed_ver)
                 source_label = "Sparkle Appcast Feed"
             elif bundle_id == "com.mediahuman.Video Converter" or name_clean.lower() == "mediahuman video converter":
+                latest_ver = "Unknown"
+                source_label = "MediaHuman Feed"
                 try:
                     ctx_mh = catalog_tls_context()
                     req_mh = urllib.request.Request("https://www.mediahuman.net/files/VideoConverter2.xml", headers={"User-Agent": "AppMechanic-macOS/1.0"})
@@ -2060,7 +2042,6 @@ def _run_scan_impl():
                     m_mh = re.search(r"<current>\s*([0-9]+(?:\.[0-9]+)+)\s*</current>", xml_mh)
                     if m_mh:
                         latest_ver = m_mh.group(1)
-                    source_label = "MediaHuman Feed"
                     homepage = "https://www.mediahuman.com/video-converter/"
                 except Exception:
                     pass
@@ -2070,10 +2051,15 @@ def _run_scan_impl():
                     latest_ver, source_label, eu_hp = eu_info
                     if not homepage:
                         homepage = eu_hp
+                elif not cask_by_token and source_label.startswith("Self-Managed"):
+                    latest_ver = "Unknown"
+                    source_label = "Homebrew Cask catalog unavailable"
 
             p_inst = parse_version(installed_ver)
             p_late = parse_version(latest_ver)
-            if p_inst and p_late:
+            if latest_ver == "Unknown":
+                status = "unchecked"
+            elif p_inst and p_late:
                 max_len = max(len(p_inst), len(p_late))
                 p_inst_padded = p_inst + [0] * (max_len - len(p_inst))
                 p_late_padded = p_late + [0] * (max_len - len(p_late))
@@ -2129,7 +2115,6 @@ def _run_scan_impl():
     cached_scan_data = report_data
     last_scan_time = datetime.now().strftime("%B %d, %Y at %I:%M %p")
     
-    total = len(report_data)
     outdated = sum(1 for x in report_data if x["status"] == "outdated")
     ignored = sum(1 for x in report_data if x["status"] == "ignored")
     up_to_date = sum(x["status"] in {"up_to_date", "false_alarm"} for x in report_data)
@@ -2151,7 +2136,7 @@ def get_macos_update_available():
     try:
         import plistlib
         import subprocess
-        output = subprocess.check_output(['plutil', '-convert', 'xml1', '-o', '-', '/Library/Preferences/com.apple.SoftwareUpdate.plist'], stderr=subprocess.DEVNULL)
+        output = subprocess.check_output(['plutil', '-convert', 'xml1', '-o', '-', '/Library/Preferences/com.apple.SoftwareUpdate.plist'], stderr=subprocess.DEVNULL, timeout=5)
         plist = plistlib.loads(output)
         updates = plist.get('RecommendedUpdates', [])
         for update in updates:
@@ -3078,9 +3063,9 @@ def get_html_content():
         <div style="background: var(--bg-color); border: 1px solid var(--card-border); padding: 2rem; border-radius: 12px; width: 400px; max-width: 90%; text-align: center;">
             <h2 style="margin-top: 0; color: var(--text-primary);">Unlock Pro Features</h2>
             <p style="color: var(--text-secondary); margin-bottom: 1.5rem; font-size: 0.9rem;">
-                App Mechanic is free to scan your macOS apps. Upgrade to Pro to unlock AI &amp; CLI tool scanning (Claude Code, Grok, Meta Muse, Vibe, OpenClaw, Homebrew, NPM, uv), one-click app launching, and release ignoring.
+                App Mechanic includes 5 free scans of your macOS apps. Upgrade to Pro to unlock AI &amp; CLI tool scanning (Claude Code, Grok, Meta Muse, Vibe, OpenClaw, Homebrew, NPM, uv), one-click app launching, and release ignoring.
             </p>
-            <input type="text" id="licenseKeyInput" aria-label="Gumroad license key" placeholder="Enter Gumroad License Key" style="width: 100%; padding: 0.8rem; border-radius: 6px; border: 1px solid var(--card-border); background: var(--card-bg); color: white; margin-bottom: 1rem; box-sizing: border-box;">
+            <input type="password" autocomplete="off" id="licenseKeyInput" aria-label="Gumroad license key" placeholder="Enter Gumroad License Key" style="width: 100%; padding: 0.8rem; border-radius: 6px; border: 1px solid var(--card-border); background: var(--card-bg); color: white; margin-bottom: 1rem; box-sizing: border-box;">
             <div style="display: flex; gap: 1rem; justify-content: center;">
                 <button onclick="document.getElementById('unlockModal').style.display='none'" class="btn" style="flex: 1;">Cancel</button>
                 <button onclick="activateLicense()" id="btnActivate" class="btn" style="flex: 1; background: var(--accent-blue); color: white; border-color: var(--accent-blue);">Activate</button>
@@ -3300,7 +3285,7 @@ def get_html_content():
         }
 
         function escapeHtmlAttr(str) {
-            return String(str || '')
+            return String(str ?? '')
                 .replace(/&/g, '&amp;')
                 .replace(/"/g, '&quot;')
                 .replace(/</g, '&lt;')
@@ -3356,11 +3341,11 @@ def get_html_content():
                 const item = document.createElement('div');
                 item.className = 'history-item';
                 item.innerHTML = `
-                    <span>${entry.timestamp}</span>
+                    <span>${escapeHtmlAttr(entry.timestamp)}</span>
                     <span>
-                        <span class="history-pct">${entry.percentage}%</span> up to date 
-                        (<span class="history-up">${entry.up_to_date_count}</span> updated, 
-                        <span style="color: var(--accent-red);">${entry.outdated_count}</span> pending)
+                        <span class="history-pct">${escapeHtmlAttr(entry.percentage)}%</span> up to date
+                        (<span class="history-up">${escapeHtmlAttr(entry.up_to_date_count)}</span> updated,
+                        <span style="color: var(--accent-red);">${escapeHtmlAttr(entry.outdated_count)}</span> pending)
                     </span>
                 `;
                 container.appendChild(item);
@@ -3466,13 +3451,15 @@ def get_html_content():
                     statusEmoji = '🟢';
                 }
                 
-                const escName = row.name.replace(/'/g, "\\'");
-                const escLaunch = (row.launch_name || row.name).replace(/'/g, "\\'");
-                const escInst = (row.installed || '').replace(/'/g, "\\'");
-                const escLate = (row.latest || '').replace(/'/g, "\\'");
-                const escSrc = (row.source || '').replace(/'/g, "\\'");
-                const escMeth = (row.install_method || '').replace(/'/g, "\\'");
-                const escCmd = (row.update_cmd || '').replace(/'/g, "\\'");
+                // Serialize arguments as JS strings, then escape the enclosing HTML attribute.
+                const arg = value => escapeHtmlAttr(JSON.stringify(String(value ?? '')));
+                const escName = arg(row.name);
+                const escLaunch = arg(row.launch_name || row.name);
+                const escInst = arg(row.installed);
+                const escLate = arg(row.latest);
+                const escSrc = arg(row.source);
+                const escMeth = arg(row.install_method);
+                const escCmd = arg(row.update_cmd);
 
                 let actionsHtml = `<div class="action-cell" style="justify-content: space-between; width: 100%;">`;
                 actionsHtml += `<div style="display: flex; gap: 0.35rem; align-items: center; flex-wrap: wrap; min-width: 0; flex: 1;">`;
@@ -3481,38 +3468,37 @@ def get_html_content():
                 if (isSelfRow) {
                     actionsHtml += `<button class="action-btn" style="border-color: rgba(59, 130, 246, 0.45); color: #93c5fd;" onclick="openSelfUpdateModal()">ℹ️ How to Update</button>`;
                 } else if (matchedBrowser) {
-                    actionsHtml += `<button class="action-btn" style="border-color: rgba(59, 130, 246, 0.45); color: #93c5fd;" title="App Mechanic is open in this browser — view update steps" onclick="openBrowserUpdateModal('${matchedBrowser.id}', '${escName}', '${escInst}', '${escLate}', '${row.status}')">🔄 How to Update</button>`;
+                    actionsHtml += `<button class="action-btn" style="border-color: rgba(59, 130, 246, 0.45); color: #93c5fd;" title="App Mechanic is open in this browser — view update steps" onclick="openBrowserUpdateModal('${matchedBrowser.id}', ${escName}, ${escInst}, ${escLate}, '${row.status}')">🔄 How to Update</button>`;
                 }
                 if (isProUnlocked) {
                     if (row.type !== 'cli' && !isSelfRow && !matchedBrowser) {
-                        let masIdArg = (row.status === 'outdated' && row.mas_id) ? `'${row.mas_id}'` : `null`;
-                        actionsHtml += `<button class="action-btn" onclick="launchApp('${escLaunch}', ${masIdArg})">🚀 Launch</button>`;
+                        let masIdArg = (row.status === 'outdated' && row.mas_id) ? arg(row.mas_id) : `null`;
+                        actionsHtml += `<button class="action-btn" onclick="launchApp(${escLaunch}, ${masIdArg})">🚀 Launch</button>`;
                     } else if (row.type === 'cli' && row.status === 'outdated' && !isSelfRow) {
-                        let cmdArg = row.update_cmd ? `'${escCmd}'` : `''`;
-                        actionsHtml += `<button class="action-btn" style="border-color: var(--accent-blue); color: var(--accent-blue);" onclick="updateCliApp('${escName}', '${escMeth}', ${cmdArg})">⬆️ Update</button>`;
+                        actionsHtml += `<button class="action-btn" style="border-color: var(--accent-blue); color: var(--accent-blue);" onclick="updateCliApp(${escName}, ${escMeth})">⬆️ Update</button>`;
                     }
                     if (row.status === 'outdated') {
-                        actionsHtml += `<button class="action-btn" onclick="ignoreRelease('${escName}', '${escLate}')">🚫 Ignore</button>`;
-                        actionsHtml += `<button class="action-btn" style="border-color: rgba(168, 85, 247, 0.4); color: #c084fc;" title="Flag this update alert as inaccurate / false positive" onclick="flagFalseAlarm('${escName}', '${escInst}', '${escLate}', '${escSrc}', '${escMeth}')">🚩 False Alarm</button>`;
+                        actionsHtml += `<button class="action-btn" onclick="ignoreRelease(${escName}, ${escLate})">🚫 Ignore</button>`;
+                        actionsHtml += `<button class="action-btn" style="border-color: rgba(168, 85, 247, 0.4); color: #c084fc;" title="Flag this update alert as inaccurate / false positive" onclick="flagFalseAlarm(${escName}, ${escInst}, ${escLate}, ${escSrc}, ${escMeth})">🚩 False Alarm</button>`;
                     } else if (row.status === 'ignored') {
-                        actionsHtml += `<button class="action-btn" onclick="unignoreRelease('${escName}')">↩️ Unignore</button>`;
+                        actionsHtml += `<button class="action-btn" onclick="unignoreRelease(${escName})">↩️ Unignore</button>`;
                     } else if (row.status === 'false_alarm') {
-                        actionsHtml += `<button class="action-btn" style="border-color: rgba(168, 85, 247, 0.4); color: #c084fc;" onclick="openFalseAlarmReportModal('${escName}', '${escInst}', '${escLate}', '${escSrc}', '${escMeth}')">📣 Report</button>`;
-                        actionsHtml += `<button class="action-btn" onclick="unflagFalseAlarm('${escName}')">↩️ Unflag</button>`;
+                        actionsHtml += `<button class="action-btn" style="border-color: rgba(168, 85, 247, 0.4); color: #c084fc;" onclick="openFalseAlarmReportModal(${escName}, ${escInst}, ${escLate}, ${escSrc}, ${escMeth})">📣 Report</button>`;
+                        actionsHtml += `<button class="action-btn" onclick="unflagFalseAlarm(${escName})">↩️ Unflag</button>`;
                     }
                 } else {
                     actionsHtml += `<button class="action-btn" onclick="document.getElementById('unlockModal').style.display='flex'">🔒 Unlock Pro</button>`;
                 }
                 actionsHtml += `</div>`;
                 actionsHtml += `<div class="custom-tooltip-wrapper" style="flex-shrink: 0;">
-                    <button class="action-btn" style="padding: 0.3rem 0.45rem; border-color: rgba(244, 63, 94, 0.35); color: #fda4af; background: rgba(244, 63, 94, 0.08);" onclick="openUpdateErrorModal('${escName}', '${escInst}', '${escLate}', '${escSrc}', '${escMeth}', '${escCmd}')">⚠️</button>
+                    <button class="action-btn" style="padding: 0.3rem 0.45rem; border-color: rgba(244, 63, 94, 0.35); color: #fda4af; background: rgba(244, 63, 94, 0.08);" onclick="openUpdateErrorModal(${escName}, ${escInst}, ${escLate}, ${escSrc}, ${escMeth}, ${escCmd})">⚠️</button>
                     <span class="tooltip-popup tooltip-right">Report / Log Update Error</span>
                 </div>`;
                 actionsHtml += `</div>`;
                 
-                let appNameHtml = row.name;
-                if (row.homepage) {
-                    appNameHtml = `<a href="${row.homepage}" target="_blank" style="color: inherit; text-decoration: none; border-bottom: 1px dotted rgba(255,255,255,0.4);">${row.name}</a>`;
+                let appNameHtml = escapeHtmlAttr(row.name);
+                if (row.homepage && /^(https?|macappstore):/i.test(row.homepage)) {
+                    appNameHtml = `<a href="${escapeHtmlAttr(row.homepage)}" target="_blank" style="color: inherit; text-decoration: none; border-bottom: 1px dotted rgba(255,255,255,0.4);">${appNameHtml}</a>`;
                 }
                 if (matchedBrowser) {
                     appNameHtml += `<span class="active-browser-tag" title="App Mechanic is currently running in this browser">This Browser</span>`;
@@ -3521,8 +3507,8 @@ def get_html_content():
                 const versionTitle = escapeHtmlAttr(`${row.installed || ''} → ${row.latest || ''}`);
                 const latestClassStyle = row.status === 'outdated' ? 'color: var(--accent-red); font-weight: bold;' : '';
                 const versionsHtml = `<div class="version-cell" title="${versionTitle}">
-                    <span class="version-token">${row.installed}</span>
-                    <span class="version-latest-wrap"><span style="opacity: 0.5; flex-shrink: 0;">➔</span><span class="version-token" style="${latestClassStyle}">${row.latest}</span></span>
+                    <span class="version-token">${escapeHtmlAttr(row.installed)}</span>
+                    <span class="version-latest-wrap"><span style="opacity: 0.5; flex-shrink: 0;">➔</span><span class="version-token" style="${latestClassStyle}">${escapeHtmlAttr(row.latest)}</span></span>
                 </div>`;
 
                 let installBg = 'rgba(16, 185, 129, 0.1)';
@@ -3573,9 +3559,9 @@ def get_html_content():
                     <td>${versionsHtml}</td>
                     <td>
                         <div class="custom-tooltip-wrapper" style="max-width: 100%; min-width: 0;">
-                            <span class="source-tag" style="background: ${installBg}; color: ${installColor}; border: 1px solid ${installBorder}; flex: 0 1 104px; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; text-align: center; display: inline-block; box-sizing: border-box;">${row.install_method}</span>
-                            <span class="tooltip-icon" style="flex-shrink: 0;" onclick="alert('Update Source: ' + '${escSrc}')">?</span>
-                            <span class="tooltip-popup">${row.source}</span>
+                            <span class="source-tag" style="background: ${installBg}; color: ${installColor}; border: 1px solid ${installBorder}; flex: 0 1 104px; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; text-align: center; display: inline-block; box-sizing: border-box;">${escapeHtmlAttr(row.install_method)}</span>
+                            <span class="tooltip-icon" style="flex-shrink: 0;" onclick="alert('Update Source: ' + ${escSrc})">?</span>
+                            <span class="tooltip-popup">${escapeHtmlAttr(row.source)}</span>
                         </div>
                     </td>
                     <td>${actionsHtml}</td>
@@ -3586,13 +3572,21 @@ def get_html_content():
             filterRows();
         }
 
+        function postAction(path, fields = {}) {
+            return fetch(path, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(fields)
+            });
+        }
+
         function activateLicense() {
             const key = document.getElementById('licenseKeyInput').value.trim();
             if (!key) return;
             const btn = document.getElementById('btnActivate');
             btn.textContent = 'Activating...';
             btn.disabled = true;
-            fetch('/api/activate?key=' + encodeURIComponent(key))
+            postAction('/api/activate', { key })
                 .then(res => res.json())
                 .then(res => {
                     if (res.status === 'success') {
@@ -3614,7 +3608,7 @@ def get_html_content():
         function ignoreRelease(appName, version) {
             if (!confirm(`Are you sure you want to ignore the ${version} release for ${appName}?`)) return;
             
-            fetch(`/api/ignore?app=${encodeURIComponent(appName)}&version=${encodeURIComponent(version)}`)
+            postAction('/api/ignore', { app: appName, version })
                 .then(res => res.json())
                 .then(res => {
                     if (res.status === 'success') {
@@ -3629,7 +3623,7 @@ def get_html_content():
         }
 
         function unignoreRelease(appName) {
-            fetch(`/api/unignore?app=${encodeURIComponent(appName)}`)
+            postAction('/api/unignore', { app: appName })
                 .then(res => res.json())
                 .then(res => {
                     if (res.status === 'success') {
@@ -3694,8 +3688,9 @@ def get_html_content():
         }
 
         function flagFalseAlarm(appName, installedVer, latestVer, source, method) {
-            const url = `/api/false_alarm?app=${encodeURIComponent(appName)}&installed=${encodeURIComponent(installedVer)}&latest=${encodeURIComponent(latestVer)}&source=${encodeURIComponent(source)}&method=${encodeURIComponent(method)}`;
-            fetch(url)
+            postAction('/api/false_alarm', {
+                app: appName, installed: installedVer, latest: latestVer, source, method
+            })
                 .then(res => res.json())
                 .then(res => {
                     if (res.status === 'success') {
@@ -3785,8 +3780,10 @@ def get_html_content():
         function saveUpdateErrorLocal(btn) {
             const c = currentUpdateErrorCtx;
             const notes = (document.getElementById('ueErrorNotes').value || '').trim();
-            const url = `/api/log_error?app=${encodeURIComponent(c.appName)}&installed=${encodeURIComponent(c.installedVer)}&latest=${encodeURIComponent(c.latestVer)}&source=${encodeURIComponent(c.source)}&method=${encodeURIComponent(c.method)}&cmd=${encodeURIComponent(c.updateCmd)}&notes=${encodeURIComponent(notes)}`;
-            fetch(url)
+            postAction('/api/log_error', {
+                app: c.appName, installed: c.installedVer, latest: c.latestVer,
+                source: c.source, method: c.method, cmd: c.updateCmd, notes
+            })
                 .then(res => res.json())
                 .then(res => {
                     if (res.status === 'success') {
@@ -3801,7 +3798,7 @@ def get_html_content():
         }
 
         function unflagFalseAlarm(appName) {
-            fetch(`/api/unflag_false_alarm?app=${encodeURIComponent(appName)}`)
+            postAction('/api/unflag_false_alarm', { app: appName })
                 .then(res => res.json())
                 .then(res => {
                     if (res.status === 'success') {
@@ -3816,11 +3813,7 @@ def get_html_content():
         }
 
         function launchApp(appName, masId = null) {
-            let url = '/api/launch?app=' + encodeURIComponent(appName);
-            if (masId) {
-                url += '&mas_id=' + encodeURIComponent(masId);
-            }
-            fetch(url)
+            postAction('/api/launch', { app: appName, mas_id: masId || '' })
                 .then(res => res.json())
                 .then(res => {
                     if (res.status !== 'success') {
@@ -3834,9 +3827,8 @@ def get_html_content():
                 });
         }
 
-        function updateCliApp(appName, method, customCmd = '') {
-            let url = `/api/update_cli?app=${encodeURIComponent(appName)}&method=${encodeURIComponent(method)}&cmd=${encodeURIComponent(customCmd)}`;
-            fetch(url)
+        function updateCliApp(appName, method) {
+            postAction('/api/update_cli', { app: appName, method })
                 .then(res => res.json())
                 .then(res => {
                     if (res.status !== 'success') {
@@ -3855,7 +3847,7 @@ def get_html_content():
             btn.classList.add('loading');
             btn.disabled = true;
 
-            fetch('/api/scan')
+            postAction('/api/scan')
                 .then(async res => {
                     if (res.status === 429) {
                         const data = await res.json();
@@ -3863,6 +3855,7 @@ def get_html_content():
                         document.getElementById('unlockModal').style.display = 'flex';
                         throw new Error('Limit reached');
                     }
+                    if (!res.ok) throw new Error('Scan failed');
                     return res.json();
                 })
                 .then(res => {
@@ -4022,7 +4015,7 @@ def get_html_content():
 
         function openMacSoftwareUpdate(btn) {
             if (btn) btn.disabled = true;
-            fetch('/api/open_software_update')
+            postAction('/api/open_software_update')
                 .then(res => res.json())
                 .then(res => {
                     if (res.status !== 'success') {
@@ -4044,7 +4037,7 @@ def get_html_content():
 
         function quitServer() {
             if (confirm("Are you sure you want to quit the App Mechanic server?")) {
-                fetch('/api/quit').then(() => {
+                postAction('/api/quit').then(() => {
                     document.body.innerHTML = '<div style="display:flex; flex-direction:column; height:100vh; align-items:center; justify-content:center; text-align:center;"><h2>App Mechanic Server Stopped.</h2><p style="color: var(--text-secondary); margin-top: 1rem;">You can safely close this tab or window.</p></div>';
                 }).catch(err => {
                     console.error('Failed to quit:', err);
@@ -4090,6 +4083,8 @@ def get_html_content():
                             btn.disabled = false;
                         }
                         updateUI(res.data, res.scan_time, res.history);
+                        if (res.limit_reached) document.getElementById('unlockModal').style.display = 'flex';
+                        if (res.scan_failed) alert('Scan failed. Check access to Applications and local storage.');
                     }
                 })
                 .catch(() => {
@@ -4138,7 +4133,7 @@ def get_html_content():
                         if (headerPill) headerPill.style.display = 'inline-flex';
                         const statusTxt = document.getElementById('selfUpdateStatusText');
                         if (statusTxt) {
-                            statusTxt.innerHTML = `<span style="color: var(--accent-red); font-weight: 600;">🔴 Update Available:</span> You are running <strong style="color: var(--text-primary);">v{{APP_VERSION}}</strong> and <strong style="color: #6ee7b7;">${data.tag_name}</strong> is ready to install! Follow these 4 steps:`;
+                            statusTxt.innerHTML = `<span style="color: var(--accent-red); font-weight: 600;">🔴 Update Available:</span> You are running <strong style="color: var(--text-primary);">v{{APP_VERSION}}</strong> and <strong style="color: #6ee7b7;">${escapeHtmlAttr(data.tag_name)}</strong> is ready to install! Follow these 4 steps:`;
                         }
                     } else {
                         const statusTxt = document.getElementById('selfUpdateStatusText');
@@ -4160,443 +4155,229 @@ def get_html_content():
     template = template.replace("{{TOTAL}}", str(total))
     template = template.replace("{{TIME_STR}}", str(last_scan_time))
     template = template.replace("{{STROKE_OFFSET}}", str(stroke_offset))
-    template = template.replace("{{HISTORY_JSON}}", json.dumps(load_history()))
+    template = template.replace("{{HISTORY_JSON}}", json.dumps(load_history()).replace("<", "\\u003c"))
     template = template.replace("{{MAC_OS}}", mac_os_version)
     template = template.replace("{{MAC_OS_UPDATE_BADGE}}", mac_os_update_badge)
     template = template.replace("{{APP_VERSION}}", APP_VERSION)
     template = template.replace("{{IS_PRO_UNLOCKED}}", "true" if is_pro_unlocked() else "false")
     return template
 
+def cli_update_command(name, method):
+    """Resolve the action from the most recent scan, never from browser-supplied shell text."""
+    row = next((item for item in cached_scan_data
+                if item.get("type") == "cli" and item["status"] == "outdated"
+                and item["name"] == name and item["install_method"] == method), None)
+    if not row:
+        return None
+    if method in {"AI CLI", "Homebrew CLI"} and row.get("update_cmd"):
+        return row["update_cmd"]
+    if not re.fullmatch(r"(?:@[\w.-]+/)?[a-zA-Z0-9][\w.+@-]*", name):
+        return None
+    if method == "NPM":
+        return build_npm_update_cmd(name)
+    return {
+        "Pipx": f"pipx upgrade {name}",
+        "uv": f"uv tool upgrade {name}",
+        "Homebrew CLI": f"brew upgrade {name}",
+    }.get(method)
+
+
+def launch_target(name, mas_id):
+    for row in cached_scan_data:
+        if row.get("type") != "gui" or (row.get("launch_name") or row["name"]) != name:
+            continue
+        if mas_id:
+            if mas_id != row.get("mas_id") or not re.fullmatch(r"[1-9][0-9]*", mas_id):
+                return None
+            return ["open", f"macappstore://apps.apple.com/app/id{mas_id}"]
+        if not name or "/" in name or name in {".", ".."}:
+            return None
+        for folder in (APPLICATIONS_DIR, os.path.join(APPLICATIONS_DIR, name)):
+            path = os.path.join(folder, f"{name}.app")
+            if os.path.exists(path):
+                return ["open", "-a", path]
+        return ["open", "-a", name]
+    return None
+
+
+def verify_purchase(key):
+    data = urllib.parse.urlencode({"product_id": GUMROAD_PRODUCT_ID, "license_key": key}).encode()
+    req = urllib.request.Request("https://api.gumroad.com/v2/licenses/verify", data=data)
+    try:
+        with urllib.request.urlopen(req, timeout=10, context=catalog_tls_context()) as response:
+            result = json.load(response)
+    except urllib.error.HTTPError as error:
+        if error.code in (400, 404):
+            return False
+        raise
+    if not isinstance(result, dict) or not isinstance(result.get("success"), bool):
+        raise ValueError("Invalid response from licensing service")
+    purchase = result.get("purchase")
+    return (result["success"] and isinstance(purchase, dict)
+            and purchase.get("refunded") is False and not purchase.get("chargebacked"))
+
+
+state_lock = threading.Lock()
+
+
+def save_dashboard_action(path, params):
+    name = params["app"]
+    if path in ("/api/ignore", "/api/unignore"):
+        filename = os.path.join(HISTORY_DIR, "ignored_releases.json")
+        entries = read_local_json(filename, {})
+        if path == "/api/ignore":
+            entries[name] = params["version"]
+        else:
+            entries.pop(name, None)
+    else:
+        entry = {
+            "installed": params.get("installed", ""),
+            "reported_latest": params.get("latest", ""),
+            "source": params.get("source", ""),
+            "install_method": params.get("method", ""),
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        if path == "/api/log_error":
+            filename = os.path.join(HISTORY_DIR, "update_errors.json")
+            entries = read_local_json(filename, [])[-99:]
+            entries.append({
+                **entry, "app": name, "update_cmd": params.get("cmd", ""),
+                "notes": params.get("notes", ""), "macos_version": platform.mac_ver()[0],
+                "app_mechanic_version": APP_VERSION,
+            })
+        else:
+            filename = os.path.join(HISTORY_DIR, "false_alarms.json")
+            entries = read_local_json(filename, {})
+            if path == "/api/false_alarm":
+                entries[name] = entry
+            else:
+                entries.pop(name, None)
+    write_local_json(filename, entries)
+
+
 class DashboardHTTPRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         return
 
-    def do_POST(self):
-        if self.path == '/api/tab_closed':
-            mark_tab_closed()
-            self.send_response(200)
-            self.send_header('Content-type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps({"status": "ok"}).encode('utf-8'))
-        elif self.path == '/api/heartbeat':
-            mark_client_activity()
-            self.send_response(200)
-            self.send_header('Content-type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps({"status": "ok"}).encode('utf-8'))
-        else:
-            self.send_response(404)
-            self.end_headers()
+    def send_json(self, code, **data):
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(json.dumps(data).encode())
+
+    def error_json(self, code, message):
+        self.send_json(code, status="error", message=message)
+
+    def local_request(self):
+        host = self.headers.get("Host")
+        port = self.server.server_address[1]
+        return (host in {f"localhost:{port}", f"127.0.0.1:{port}"}
+                and self.headers.get("Origin") in (None, f"http://{host}"))
 
     def do_GET(self):
-        global cached_scan_data, last_scan_time, is_scanning
-        if self.path != '/api/quit':
-            mark_client_activity()
-        if self.path == '/api/heartbeat':
+        if not self.local_request():
+            return self.error_json(403, "Local dashboard requests only.")
+        mark_client_activity()
+        if self.path == "/api/heartbeat":
+            self.send_json(200, status="ok")
+        elif self.path == "/":
             self.send_response(200)
-            self.send_header('Content-type', 'application/json')
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Frame-Options", "DENY")
             self.end_headers()
-            self.wfile.write(json.dumps({"status": "ok"}).encode('utf-8'))
-            return
-        if self.path == '/':
-            self.send_response(200)
-            self.send_header('Content-type', 'text/html; charset=utf-8')
-            self.end_headers()
-            self.wfile.write(get_html_content().encode('utf-8'))
-        elif self.path == '/api/data':
-            self.send_response(200)
-            self.send_header('Content-type', 'application/json')
-            self.end_headers()
-            response = {
-                "data": cached_scan_data,
-                "scan_time": last_scan_time,
-                "history": load_history(),
-                "scanning": is_scanning
-            }
-            self.wfile.write(json.dumps(response).encode('utf-8'))
-        elif self.path == '/api/scan':
-            if not check_and_increment_scan_usage():
-                self.send_response(429)
-                self.send_header('Content-type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"status": "error", "message": "You have reached your free scan limit of 5 scans. Please upgrade to Pro to continue scanning."}).encode('utf-8'))
-                return
-            new_data = run_scan()
-            self.send_response(200)
-            self.send_header('Content-type', 'application/json')
-            self.end_headers()
-            response = {
-                "data": new_data,
-                "scan_time": last_scan_time,
-                "history": load_history()
-            }
-            self.wfile.write(json.dumps(response).encode('utf-8'))
-        elif self.path == '/api/quit':
-            self.send_response(200)
-            self.send_header('Content-type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps({"status": "shutting down"}).encode('utf-8'))
-            request_shutdown("user clicked Quit")
-        elif self.path.startswith('/api/launch'):
-            if not is_pro_unlocked():
-                self.send_response(403)
-                self.send_header('Content-type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"status": "error", "message": "Pro license required"}).encode('utf-8'))
-                return
-            from urllib.parse import urlparse, parse_qs
-            query_components = parse_qs(urlparse(self.path).query)
-            app_name = query_components.get('app', [''])[0]
-            mas_id = query_components.get('mas_id', [''])[0]
-            if app_name or mas_id:
-                try:
-                    if mas_id and mas_id != "0":
-                        subprocess.Popen(["open", f"macappstore://apps.apple.com/app/id{mas_id}"])
-                    else:
-                        app_path = os.path.join("/Applications", f"{app_name}.app")
-                        sub_path = os.path.join("/Applications", app_name, f"{app_name}.app")
-                        if os.path.exists(app_path):
-                            target = app_path
-                        elif os.path.exists(sub_path):
-                            target = sub_path
-                        else:
-                            target = app_name
-                        subprocess.Popen(["open", "-a", target], env=clean_subprocess_env())
-                    self.send_response(200)
-                    self.send_header('Content-type', 'application/json')
-                    self.end_headers()
-                    self.wfile.write(json.dumps({"status": "success"}).encode('utf-8'))
-                except Exception as e:
-                    self.send_response(500)
-                    self.send_header('Content-type', 'application/json')
-                    self.end_headers()
-                    self.wfile.write(json.dumps({"status": "error", "message": str(e)}).encode('utf-8'))
-            else:
-                self.send_response(400)
-                self.send_header('Content-type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"status": "error", "message": "Missing app parameter"}).encode('utf-8'))
-        elif self.path == '/api/open_software_update':
-            try:
-                subprocess.Popen(["open", "x-apple.systempreferences:com.apple.Software-Update-Settings.extension"])
-                self.send_response(200)
-                self.send_header('Content-type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"status": "success"}).encode('utf-8'))
-            except Exception as e:
-                self.send_response(500)
-                self.send_header('Content-type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"status": "error", "message": str(e)}).encode('utf-8'))
-        elif self.path.startswith('/api/update_cli'):
-            if not is_pro_unlocked():
-                self.send_response(403)
-                self.send_header('Content-type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"status": "error", "message": "Pro license required"}).encode('utf-8'))
-                return
-            from urllib.parse import urlparse, parse_qs
-            query_components = parse_qs(urlparse(self.path).query)
-            app_name = query_components.get('app', [''])[0]
-            install_method = query_components.get('method', [''])[0]
-            custom_cmd = query_components.get('cmd', [''])[0]
-            if app_name and install_method:
-                cmd = ""
-                if install_method == "NPM":
-                    cmd = build_npm_update_cmd(app_name)
-                elif install_method == "Pipx":
-                    cmd = f"pipx upgrade {app_name}"
-                elif install_method == "uv":
-                    cmd = f"uv tool upgrade {app_name}"
-                elif install_method == "Homebrew CLI":
-                    cmd = custom_cmd if custom_cmd else f"brew upgrade {app_name}"
-                elif install_method == "AI CLI" and custom_cmd:
-                    cmd = custom_cmd
-                
-                if cmd:
-                    if any(tok in cmd for tok in ("npm ", "npx ", "node ", "openclaw-safe-update")):
-                        cmd = wrap_cli_cmd_with_node_path(cmd)
-                    try:
-                        escaped_cmd = cmd.replace('\\', '\\\\').replace('"', '\\"')
-                        applescript = f'''
-                        tell application "Terminal"
-                            activate
-                            do script "{escaped_cmd}"
-                        end tell
-                        '''
-                        subprocess.Popen(["osascript", "-e", applescript], env=clean_subprocess_env())
-                        self.send_response(200)
-                        self.send_header('Content-type', 'application/json')
-                        self.end_headers()
-                        self.wfile.write(json.dumps({"status": "success"}).encode('utf-8'))
-                    except Exception as e:
-                        self.send_response(500)
-                        self.send_header('Content-type', 'application/json')
-                        self.end_headers()
-                        self.wfile.write(json.dumps({"status": "error", "message": str(e)}).encode('utf-8'))
-                else:
-                    self.send_response(400)
-                    self.send_header('Content-type', 'application/json')
-                    self.end_headers()
-                    self.wfile.write(json.dumps({"status": "error", "message": "Unsupported install method"}).encode('utf-8'))
-            else:
-                self.send_response(400)
-                self.send_header('Content-type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"status": "error", "message": "Missing parameters"}).encode('utf-8'))
-        elif self.path.startswith('/api/log_error'):
-            from urllib.parse import urlparse, parse_qs
-            query_components = parse_qs(urlparse(self.path).query)
-            app_name = query_components.get('app', [''])[0]
-            installed_v = query_components.get('installed', [''])[0]
-            latest_v = query_components.get('latest', [''])[0]
-            source = query_components.get('source', [''])[0]
-            method = query_components.get('method', [''])[0]
-            cmd = query_components.get('cmd', [''])[0]
-            notes = query_components.get('notes', [''])[0]
-            if app_name:
-                try:
-                    os.makedirs(HISTORY_DIR, exist_ok=True)
-                    err_file = os.path.join(HISTORY_DIR, "update_errors.json")
-                    err_data = []
-                    if os.path.exists(err_file):
-                        try:
-                            with open(err_file, 'r') as f:
-                                loaded = json.load(f)
-                                if isinstance(loaded, list):
-                                    err_data = loaded
-                        except Exception:
-                            pass
-                    err_data.append({
-                        "app": app_name,
-                        "installed": installed_v,
-                        "reported_latest": latest_v,
-                        "source": source,
-                        "install_method": method,
-                        "update_cmd": cmd,
-                        "notes": notes,
-                        "macos_version": platform.mac_ver()[0],
-                        "app_mechanic_version": APP_VERSION,
-                        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    })
-                    err_data = err_data[-100:]
-                    with open(err_file, 'w') as f:
-                        json.dump(err_data, f, indent=2)
-                    self.send_response(200)
-                    self.send_header('Content-type', 'application/json')
-                    self.end_headers()
-                    self.wfile.write(json.dumps({"status": "success"}).encode('utf-8'))
-                except Exception as e:
-                    self.send_response(500)
-                    self.send_header('Content-type', 'application/json')
-                    self.end_headers()
-                    self.wfile.write(json.dumps({"status": "error", "message": str(e)}).encode('utf-8'))
-            else:
-                self.send_response(400)
-                self.send_header('Content-type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"status": "error", "message": "Missing app parameter"}).encode('utf-8'))
-        elif self.path.startswith('/api/ignore'):
-            if not is_pro_unlocked():
-                self.send_response(403)
-                self.send_header('Content-type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"status": "error", "message": "Pro license required"}).encode('utf-8'))
-                return
-            from urllib.parse import urlparse, parse_qs
-            query_components = parse_qs(urlparse(self.path).query)
-            app_name = query_components.get('app', [''])[0]
-            version = query_components.get('version', [''])[0]
-            if app_name and version:
-                try:
-                    ignore_file = os.path.join(HISTORY_DIR, "ignored_releases.json")
-                    ignored = {}
-                    if os.path.exists(ignore_file):
-                        with open(ignore_file, 'r') as f:
-                            ignored = json.load(f)
-                    ignored[app_name] = version
-                    with open(ignore_file, 'w') as f:
-                        json.dump(ignored, f)
-                    self.send_response(200)
-                    self.send_header('Content-type', 'application/json')
-                    self.end_headers()
-                    self.wfile.write(json.dumps({"status": "success"}).encode('utf-8'))
-                except Exception as e:
-                    self.send_response(500)
-                    self.send_header('Content-type', 'application/json')
-                    self.end_headers()
-                    self.wfile.write(json.dumps({"status": "error", "message": str(e)}).encode('utf-8'))
-            else:
-                self.send_response(400)
-                self.send_header('Content-type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"status": "error", "message": "Missing parameters"}).encode('utf-8'))
-        elif self.path.startswith('/api/unignore'):
-            if not is_pro_unlocked():
-                self.send_response(403)
-                self.send_header('Content-type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"status": "error", "message": "Pro license required"}).encode('utf-8'))
-                return
-            from urllib.parse import urlparse, parse_qs
-            query_components = parse_qs(urlparse(self.path).query)
-            app_name = query_components.get('app', [''])[0]
-            if app_name:
-                try:
-                    ignore_file = os.path.join(HISTORY_DIR, "ignored_releases.json")
-                    ignored = {}
-                    if os.path.exists(ignore_file):
-                        with open(ignore_file, 'r') as f:
-                            ignored = json.load(f)
-                    if app_name in ignored:
-                        del ignored[app_name]
-                        with open(ignore_file, 'w') as f:
-                            json.dump(ignored, f)
-                    self.send_response(200)
-                    self.send_header('Content-type', 'application/json')
-                    self.end_headers()
-                    self.wfile.write(json.dumps({"status": "success"}).encode('utf-8'))
-                except Exception as e:
-                    self.send_response(500)
-                    self.send_header('Content-type', 'application/json')
-                    self.end_headers()
-                    self.wfile.write(json.dumps({"status": "error", "message": str(e)}).encode('utf-8'))
-            else:
-                self.send_response(400)
-                self.send_header('Content-type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"status": "error", "message": "Missing parameters"}).encode('utf-8'))
-        elif self.path.startswith('/api/false_alarm'):
-            if not is_pro_unlocked():
-                self.send_response(403)
-                self.send_header('Content-type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"status": "error", "message": "Pro license required"}).encode('utf-8'))
-                return
-            from urllib.parse import urlparse, parse_qs
-            query_components = parse_qs(urlparse(self.path).query)
-            app_name = query_components.get('app', [''])[0]
-            installed_v = query_components.get('installed', [''])[0]
-            latest_v = query_components.get('latest', [''])[0]
-            source = query_components.get('source', [''])[0]
-            method = query_components.get('method', [''])[0]
-            if app_name:
-                try:
-                    if not os.path.exists(HISTORY_DIR):
-                        os.makedirs(HISTORY_DIR)
-                    fa_file = os.path.join(HISTORY_DIR, "false_alarms.json")
-                    fa_data = {}
-                    if os.path.exists(fa_file):
-                        with open(fa_file, 'r') as f:
-                            fa_data = json.load(f)
-                    fa_data[app_name] = {
-                        "installed": installed_v,
-                        "reported_latest": latest_v,
-                        "source": source,
-                        "install_method": method,
-                        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    }
-                    with open(fa_file, 'w') as f:
-                        json.dump(fa_data, f, indent=2)
-                    self.send_response(200)
-                    self.send_header('Content-type', 'application/json')
-                    self.end_headers()
-                    self.wfile.write(json.dumps({"status": "success"}).encode('utf-8'))
-                except Exception as e:
-                    self.send_response(500)
-                    self.send_header('Content-type', 'application/json')
-                    self.end_headers()
-                    self.wfile.write(json.dumps({"status": "error", "message": str(e)}).encode('utf-8'))
-            else:
-                self.send_response(400)
-                self.send_header('Content-type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"status": "error", "message": "Missing parameters"}).encode('utf-8'))
-        elif self.path.startswith('/api/unflag_false_alarm'):
-            if not is_pro_unlocked():
-                self.send_response(403)
-                self.send_header('Content-type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"status": "error", "message": "Pro license required"}).encode('utf-8'))
-                return
-            from urllib.parse import urlparse, parse_qs
-            query_components = parse_qs(urlparse(self.path).query)
-            app_name = query_components.get('app', [''])[0]
-            if app_name:
-                try:
-                    fa_file = os.path.join(HISTORY_DIR, "false_alarms.json")
-                    fa_data = {}
-                    if os.path.exists(fa_file):
-                        with open(fa_file, 'r') as f:
-                            fa_data = json.load(f)
-                    if app_name in fa_data:
-                        del fa_data[app_name]
-                        with open(fa_file, 'w') as f:
-                            json.dump(fa_data, f, indent=2)
-                    self.send_response(200)
-                    self.send_header('Content-type', 'application/json')
-                    self.end_headers()
-                    self.wfile.write(json.dumps({"status": "success"}).encode('utf-8'))
-                except Exception as e:
-                    self.send_response(500)
-                    self.send_header('Content-type', 'application/json')
-                    self.end_headers()
-                    self.wfile.write(json.dumps({"status": "error", "message": str(e)}).encode('utf-8'))
-            else:
-                self.send_response(400)
-                self.send_header('Content-type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"status": "error", "message": "Missing parameters"}).encode('utf-8'))
-        elif self.path.startswith('/api/activate'):
-            from urllib.parse import urlparse, parse_qs
-            query_components = parse_qs(urlparse(self.path).query)
-            key = query_components.get('key', [''])[0].strip()
-            if not key:
-                self.send_response(400)
-                self.send_header('Content-type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"status": "error", "message": "No key provided"}).encode('utf-8'))
-                return
-
-            try:
-                # Call Gumroad API
-                import urllib.parse
-                import urllib.request
-                
-                data = urllib.parse.urlencode({"product_id": GUMROAD_PRODUCT_ID, "license_key": key}).encode('utf-8')
-                req = urllib.request.Request("https://api.gumroad.com/v2/licenses/verify", data=data)
-                
-                try:
-                    with urllib.request.urlopen(req, timeout=10, context=catalog_tls_context()) as response:
-                        res_data = json.loads(response.read().decode('utf-8'))
-                        purchase = res_data.get("purchase")
-                        if res_data.get("success") is True and isinstance(purchase, dict) and purchase.get("refunded") is False:
-                            # Valid!
-                            with open(LICENSE_FILE, 'w') as f:
-                                json.dump({"valid": True, "key": key}, f)
-                            run_scan()
-                            self.send_response(200)
-                            self.send_header('Content-type', 'application/json')
-                            self.end_headers()
-                            self.wfile.write(json.dumps({"status": "success"}).encode('utf-8'))
-                        else:
-                            self.send_response(400)
-                            self.send_header('Content-type', 'application/json')
-                            self.end_headers()
-                            self.wfile.write(json.dumps({"status": "error", "message": "Invalid or refunded license key."}).encode('utf-8'))
-                except urllib.error.HTTPError as e:
-                    self.send_response(400)
-                    self.send_header('Content-type', 'application/json')
-                    self.end_headers()
-                    self.wfile.write(json.dumps({"status": "error", "message": "Invalid license key."}).encode('utf-8'))
-            except Exception as e:
-                self.send_response(500)
-                self.send_header('Content-type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"status": "error", "message": "Failed to connect to licensing server"}).encode('utf-8'))
+            self.wfile.write(get_html_content().encode())
+        elif self.path == "/api/data":
+            self.send_json(200, data=cached_scan_data, scan_time=last_scan_time, history=load_history(),
+                           scanning=is_scanning, limit_reached=scan_limit_reached, scan_failed=scan_failed)
         else:
-            self.send_response(404)
-            self.end_headers()
+            self.error_json(404, "Unknown endpoint.")
+
+    def do_POST(self):
+        if not self.local_request():
+            return self.error_json(403, "Local dashboard requests only.")
+        if self.path == "/api/tab_closed":
+            mark_tab_closed()
+            return self.send_json(200, status="ok")
+        mark_client_activity()
+        if self.path == "/api/heartbeat":
+            return self.send_json(200, status="ok")
+        if self.headers.get_content_type() != "application/json":
+            return self.error_json(415, "Expected JSON.")
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 65536:
+                return self.error_json(400, "Invalid request size.")
+            params = json.loads(self.rfile.read(length))
+            if not isinstance(params, dict) or not all(isinstance(v, str) for v in params.values()):
+                return self.error_json(400, "Expected string fields.")
+        except (ValueError, RecursionError):
+            return self.error_json(400, "Invalid JSON.")
+        try:
+            self.handle_action(params)
+        except OSError:
+            self.error_json(500, "Could not perform the local action. Check permissions and try again.")
+
+    def handle_action(self, params):
+        if self.path == "/api/quit":
+            self.send_json(200, status="shutting down")
+            return request_shutdown("user clicked Quit")
+        if self.path == "/api/scan":
+            data = run_scan()
+            if data is None and scan_limit_reached:
+                return self.error_json(429, "You have used all 5 free scans. Upgrade to Pro to continue.")
+            if data is None:
+                return self.error_json(500, "Could not complete the scan.")
+            return self.send_json(200, data=data, scan_time=last_scan_time, history=load_history())
+        if self.path == "/api/activate":
+            key = params.get("key", "").strip()
+            if not key:
+                return self.error_json(400, "No key provided.")
+            try:
+                valid = verify_purchase(key)
+            except (OSError, ValueError, http.client.HTTPException):
+                return self.error_json(502, "Unable to verify the license. Please try again later.")
+            if not valid:
+                return self.error_json(400, "Invalid or refunded license key.")
+            write_local_json(LICENSE_FILE, {"valid": True, "key": key})
+            run_scan()
+            return self.send_json(200, status="success")
+        if self.path == "/api/open_software_update":
+            subprocess.Popen(["open", "x-apple.systempreferences:com.apple.Software-Update-Settings.extension"])
+            return self.send_json(200, status="success")
+
+        if self.path not in {"/api/launch", "/api/update_cli", "/api/log_error", "/api/ignore",
+                             "/api/unignore", "/api/false_alarm", "/api/unflag_false_alarm"}:
+            return self.error_json(404, "Unknown endpoint.")
+        if self.path != "/api/log_error" and not is_pro_unlocked():
+            return self.error_json(403, "Pro license required.")
+        name = params.get("app")
+        if not name or (self.path == "/api/ignore" and not params.get("version")):
+            return self.error_json(400, "Missing parameters.")
+        if self.path == "/api/launch":
+            target = launch_target(name, params.get("mas_id"))
+            if not target:
+                return self.error_json(400, "Choose an application from the current scan.")
+            subprocess.Popen(target, env=clean_subprocess_env())
+        elif self.path == "/api/update_cli":
+            cmd = cli_update_command(name, params.get("method"))
+            if not cmd or "cmd" in params:
+                return self.error_json(400, "Choose an available update from the current scan.")
+            if any(tok in cmd for tok in ("npm ", "npx ", "node ", "openclaw-safe-update")):
+                cmd = wrap_cli_cmd_with_node_path(cmd)
+            script = """on run argv
+                tell application "Terminal"
+                    activate
+                    do script (item 1 of argv)
+                end tell
+            end run"""
+            subprocess.Popen(["osascript", "-e", script, cmd], env=clean_subprocess_env())
+        else:
+            with state_lock:
+                save_dashboard_action(self.path, params)
+        self.send_json(200, status="success")
+
 
 class ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
@@ -4759,26 +4540,29 @@ def _run_cocoa_app(port=8000):
     app.run()
 
 def start_server(port=8000):
-    global _active_httpd, _app_port
+    global _active_httpd, _app_port, is_scanning
     _app_port = port
     handler = DashboardHTTPRequestHandler
 
     try:
         httpd = ThreadedTCPServer(("127.0.0.1", port), handler)
     except OSError as e:
-        if e.errno == 48:
-            print(f"Port {port} is already in use. Opening existing instance...")
-            open_dashboard(port)
-            sys.exit(0)
-        else:
-            raise e
+        if e.errno != errno.EADDRINUSE:
+            raise
+        if not dashboard_running(port):
+            sys.exit(f"Port {port} is in use by another service. Close it and try again.")
+        open_dashboard(port)
+        return
 
+    # Only consume a scan after successfully acquiring the local port.
+    is_scanning = True
+    threading.Thread(target=run_scan, daemon=True).start()
     _active_httpd = httpd
-    print(f"==========================================")
+    print("==========================================")
     print(f"  Dashboard Server Running on port {port}")
     print(f"  Access UI at http://localhost:{port}")
-    print(f"  Press Ctrl+C in this Terminal to exit.")
-    print(f"==========================================")
+    print("  Press Ctrl+C in this Terminal to exit.")
+    print("==========================================")
 
     threading.Thread(target=_heartbeat_watchdog, daemon=True).start()
     open_dashboard(port)
@@ -4814,30 +4598,30 @@ def start_server(port=8000):
             except Exception:
                 pass
 
-def check_single_instance(port=8000):
-    """If another instance is already running on the port, open the browser to it and exit."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        # connect_ex returns 0 if connection succeeds (meaning port is actively in use by our app)
-        if s.connect_ex(('localhost', port)) == 0:
-            print(f"App Mechanic is already running on port {port}. Opening existing instance...")
-            subprocess.call(['open', f'http://localhost:{port}'])
-            # Delay exit slightly so macOS Finder doesn't show "not open anymore" error
-            time.sleep(1.5)
-            sys.exit(0)
+def dashboard_running(port):
+    """Only reopen a listener that responds to our dashboard heartbeat."""
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        connection.request("GET", "/api/heartbeat")
+        response = connection.getresponse()
+        return response.status == 200 and json.loads(response.read(1024)) == {"status": "ok"}
+    except (OSError, ValueError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
+
 
 def main():
-    global is_scanning
+    if not getattr(sys, "frozen", False):
+        parser = argparse.ArgumentParser(description="Scan macOS applications and open the local dashboard.")
+        parser.add_argument("--version", action="version", version=f"App Mechanic {APP_VERSION}")
+        parser.parse_args()
+        if sys.platform != "darwin":
+            parser.error("App Mechanic requires macOS")
     print("==========================================")
     print("            App Mechanic                  ")
     print("==========================================")
     
-    check_single_instance(port=8000)
-    
-    # Mark scanning true and launch the initial scan in a background thread so the
-    # browser dashboard opens immediately (<1s) with a live "Scanning your Mac..." modal
-    # instead of leaving the user with 20-30s of dead air.
-    is_scanning = True
-    threading.Thread(target=run_scan, daemon=True).start()
     start_server(port=8000)
 
 if __name__ == "__main__":
