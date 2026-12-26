@@ -59,3 +59,11 @@ class LicenseTests(unittest.TestCase):
                 for key, available in [("retired-test-fixture", False), ("verified-test-fixture", True)]:
                     cache.write_text(json.dumps({"valid": True, "key": key}))
                     self.assertEqual(app.is_pro_unlocked(), available)
+
+
+def test_activation_reports_followup_scan_failure(dashboard, monkeypatch):
+    monkeypatch.setattr(app, "verify_purchase", lambda key: True)
+    monkeypatch.setattr(app, "run_scan", lambda: None)
+    status, message = dashboard("/api/activate", {"key": "fixture-only"})
+    assert status == 200 and message["status"] == "success" and "scan failed" in message["message"]
+    assert app.is_pro_unlocked()

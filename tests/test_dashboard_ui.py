@@ -32,8 +32,20 @@ class DashboardUITests(unittest.TestCase):
 
 
 def test_open_software_update_endpoint(dashboard):
-    with patch.object(app.subprocess, "Popen") as popen:
+    with patch.object(app.subprocess, "run") as run:
         assert dashboard("/api/open_software_update") == (200, {"status": "success"})
-    popen.assert_called_once_with(
-        ["open", "x-apple.systempreferences:com.apple.Software-Update-Settings.extension"]
-    )
+    run.assert_called_once()
+    assert run.call_args.args[0] == [
+        "/usr/bin/open", "x-apple.systempreferences:com.apple.Software-Update-Settings.extension"
+    ]
+
+
+def test_system_metadata_is_only_rendered_as_text(monkeypatch):
+    text = """<&"'>"""
+    monkeypatch.setattr(app, "get_macos_update_available", lambda: text)
+    monkeypatch.setattr(app.platform, "mac_ver", lambda: (text, (), ""))
+    page = app.get_html_content()
+    assert text not in page
+    assert page.count("&lt;&amp;&quot;&#x27;&gt;") == 2
+    assert "onclick=" not in page and "oninput=" not in page
+    assert "{{" not in page
