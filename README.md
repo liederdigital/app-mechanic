@@ -7,7 +7,7 @@
 🌐 **Official Website & Live Interactive Simulator:** [https://appmechanic.dev](https://appmechanic.dev) (companion repo: [`liederdigital/appmechanic.dev`](https://github.com/liederdigital/appmechanic.dev))  
 ⚡ **Get App Mechanic Pro (\$12 once, no subscription):** [https://store.liederdigital.com/l/appmechanic](https://store.liederdigital.com/l/appmechanic)
 
-It serves a glassmorphic dark-mode dashboard directly on `http://localhost:8000` so you can see the health of your entire Mac software stack at a glance.
+It serves a glassmorphic dark-mode dashboard directly on `http://127.0.0.1:8000` so you can see the health of your entire Mac software stack at a glance.
 
 ---
 
@@ -52,11 +52,13 @@ The scanner downloads the Homebrew Cask catalog directly. The local [Homebrew](h
 
 ## Run from source
 
-On macOS, run `python3 app_mechanic.py` to start a scan and open the dashboard at `http://localhost:8000`. Use `--help` or `--version` for information without scanning. Quit from the dashboard or press Control-C in the terminal.
+On macOS, run `python3 app_mechanic.py` to start a scan and open the dashboard at `http://127.0.0.1:8000`. Use `--help` or `--version` for information without scanning. Quit from the dashboard or press Control-C in the terminal.
+
+Use the numeric loopback address for bookmarks. The dashboard accepts only `127.0.0.1` on its listening port. Each POST requires the exact dashboard Origin, a token issued for this server session and a JSON body. Reload old tabs after restarting the app. These checks protect against other sites in your browser. A local process with access to the dashboard can still read the token.
 
 ## Development checks
 
-The tests use temporary state and mocked commands and services. CI runs them on Linux with Python 3.11 and 3.14. From the repository root, run
+The offline tests use temporary app bundles, mocked commands and services, and a temporary HTTP listener on `127.0.0.1`. CI runs them on Linux with Python 3.11 and 3.14. From the repository root, run
 
 ```bash
 python3 -m venv .venv
@@ -67,6 +69,17 @@ python -m compileall -q app_mechanic.py setup.py tests
 python -m ruff check --select E4,E7,E9,F app_mechanic.py setup.py tests
 python -m pytest -q
 ```
+
+The separate browser job uses Playwright and axe-core. With the virtual environment active and npm available, install the browser tools once before running the offline checks.
+
+```bash
+python -m pip install playwright==1.57.0
+python -m playwright install --only-shell chromium
+npm install --prefix .venv --ignore-scripts --no-audit --no-fund axe-core@4.11.1
+python -m pytest -q tests/browser_check.py
+```
+
+The browser checks block external requests and exercise keyboard navigation, dialog focus, scan failures and metadata rendering. They run automated [WCAG 2.2](https://www.w3.org/TR/WCAG22/) A and AA checks on the dashboard and dialogs. Manual review with VoiceOver and keyboard navigation on macOS is still needed to assess full conformance.
 
 ## Build on macOS
 

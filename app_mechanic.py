@@ -3,12 +3,14 @@ import argparse
 import errno
 import glob as _glob
 import hashlib
+import html
 import http.client
 import json
 import os
 import platform
 import plistlib
 import re
+import secrets
 import shlex
 import socketserver
 import ssl
@@ -91,6 +93,9 @@ def get_node_bin_dirs():
 def wrap_cli_cmd_with_node_path(cmd):
     """Ensure Terminal commands that invoke npm/node/npx can find `node` even when node@XX is keg-only."""
     node_dirs = get_node_bin_dirs()
+    # Terminal receives shell text. Never put controls or path separators from
+    # a discovered directory into the command, even inside a quoted argument.
+    node_dirs = [d for d in node_dirs if os.path.isabs(d) and d.isprintable() and ":" not in d]
     if not node_dirs:
         return cmd
     path_prefix = ":".join(node_dirs)
@@ -104,6 +109,7 @@ scan_limit_reached = False
 scan_failed = False
 scan_lock = threading.Lock()
 
+DASHBOARD_HOST = "127.0.0.1"
 APPLICATIONS_DIR = "/Applications"
 HISTORY_DIR = os.path.expanduser("~/Library/Application Support/AppMechanic")
 APP_VERSION = "0.6.11"
@@ -124,7 +130,7 @@ def is_pro_unlocked():
             return False
         # Older builds persisted a development override in the same format as purchases.
         return hashlib.sha256(key.encode()).hexdigest() != RETIRED_DEVELOPMENT_KEY_HASH
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return False
 
 USAGE_FILE = os.path.join(HISTORY_DIR, "usage.json")
@@ -135,7 +141,7 @@ def read_local_json(path, default):
             data = json.load(f)
         if isinstance(data, type(default)):
             return data
-    except (FileNotFoundError, ValueError):
+    except (FileNotFoundError, ValueError, RecursionError):
         pass
     return default
 
@@ -379,8 +385,15 @@ def satisfies_node_engine(node_version, engine_range):
             return True
     return not any_parsed
 
+NPM_PACKAGE = re.compile(r"(?:@[a-zA-Z0-9][a-zA-Z0-9_.-]*/)?[a-zA-Z0-9][a-zA-Z0-9_.-]*")
+PYTHON_PACKAGE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
+BREW_FORMULA = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.+-]*(?:@[0-9]+(?:\.[0-9]+)*)?")
+
+
 def build_npm_update_cmd(app_name):
-    return f"npm install -g {app_name}@latest"
+    if not NPM_PACKAGE.fullmatch(app_name):
+        return None
+    return shlex.join(["npm", "install", "-g", f"{app_name}@latest"])
 
 def get_node_version_for_npm(npm_bin, env=None):
     candidates = []
@@ -406,6 +419,8 @@ def get_node_version_for_npm(npm_bin, env=None):
     return ""
 
 def get_npm_package_node_engine(npm_bin, pkg_name, pkg_version, env=None):
+    if not NPM_PACKAGE.fullmatch(pkg_name) or not re.fullmatch(r"v?[0-9][a-zA-Z0-9.+-]*", pkg_version):
+        return ""
     try:
         res = subprocess.run(
             [npm_bin, "view", f"{pkg_name}@{pkg_version}", "engines.node", "--json"],
@@ -578,7 +593,7 @@ def get_npm_tools():
                 version = info.get("version")
                 if not isinstance(version, str) or not version:
                     version = "Unknown"
-                if name in ("npm", "corepack") or name in seen:
+                if not NPM_PACKAGE.fullmatch(name) or name in ("npm", "corepack") or name in seen:
                     continue
                 seen.add(name)
                 latest = version
@@ -693,9 +708,26 @@ def get_uv_tools():
     tools = []
     for line in result.stdout.splitlines():
         match = re.fullmatch(r"([a-zA-Z0-9_.-]+)\s+v?([0-9]\S*)", line.strip())
-        if match:
+        if match and PYTHON_PACKAGE.fullmatch(match[1]):
             tools.append(python_tool(*match.groups(), "uv", context))
     return tools
+
+
+def ai_update_commands():
+    """Trusted Terminal commands for the built-in AI tools, keyed by display name."""
+    commands = {entry["display"]: entry["update_cmd"] for entry in ai_cli_catalog()}
+    commands.update({
+        "Grok Build / CLI (grok)": "grok update",
+        "Meta Muse (muse)": "MUSE_SYNC_UPDATE=1 muse --version",
+        "Herdr Agent Workspace (herdr)": "herdr update",
+        "Hermes Agent (hermes)": "pgrep -x Hermes >/dev/null && { killall Hermes; hermes update --yes && open -a Hermes; } || hermes update --yes",
+        "OpenClaw Gateway (openclaw)": (
+            "openclaw-safe-update" if os.path.exists(os.path.expanduser("~/.local/bin/openclaw-safe-update"))
+            else "npm install -g --force --allow-scripts=@google/genai,esbuild,koffi,protobufjs,openclaw openclaw@latest"
+        ),
+        "Antigravity CLI (agy)": "open -a Antigravity",
+    })
+    return commands
 
 
 def get_ai_cli_tools():
@@ -726,7 +758,6 @@ def get_ai_cli_tools():
                     "status": status,
                     "source": "xAI CLI",
                     "install_method": "AI CLI",
-                    "update_cmd": "grok update",
                     "homepage": "https://x.ai",
                     "type": "cli"
                 })
@@ -749,7 +780,6 @@ def get_ai_cli_tools():
                 "status": status,
                 "source": "Meta AI Channel",
                 "install_method": "AI CLI",
-                "update_cmd": "MUSE_SYNC_UPDATE=1 muse --version",
                 "homepage": "https://meta.ai",
                 "type": "cli"
             })
@@ -772,7 +802,6 @@ def get_ai_cli_tools():
                 "status": status,
                 "source": "herdr.dev Manifest",
                 "install_method": "AI CLI",
-                "update_cmd": "herdr update",
                 "homepage": "https://herdr.dev",
                 "type": "cli"
             })
@@ -803,7 +832,6 @@ def get_ai_cli_tools():
                 "status": status,
                 "source": "NousResearch Git",
                 "install_method": "AI CLI",
-                "update_cmd": "pgrep -x Hermes >/dev/null && { killall Hermes; hermes update --yes && open -a Hermes; } || hermes update --yes",
                 "homepage": "https://github.com/NousResearch/hermes-agent",
                 "type": "cli"
             })
@@ -853,7 +881,6 @@ def get_ai_cli_tools():
                 "status": status,
                 "source": "OpenClaw NPM",
                 "install_method": "AI CLI",
-                "update_cmd": "openclaw-safe-update" if os.path.exists(openclaw_updater) else "npm install -g --force --allow-scripts=@google/genai,esbuild,koffi,protobufjs,openclaw openclaw@latest",
                 "homepage": "https://www.npmjs.com/package/openclaw",
                 "type": "cli"
             })
@@ -874,16 +901,56 @@ def get_ai_cli_tools():
                 "status": "unchecked",
                 "source": "Antigravity Bundle",
                 "install_method": "AI CLI",
-                "update_cmd": "open -a Antigravity",
                 "homepage": "https://idx.dev",
                 "type": "cli"
             })
         except Exception:
             pass
 
-    # 7. Comprehensive Registry Catalog of Major AI & Vibe-Coding CLIs
+    commands = ai_update_commands()
+    for tool in tools:
+        tool["update_cmd"] = commands[tool["name"]]
+
+    for entry in ai_cli_catalog():
+        matched_name, bin_path = find_cli_bin(entry["bins"])
+        if not bin_path or matched_name in seen_bins:
+            continue
+        seen_bins.add(matched_name)
+        try:
+            res = subprocess.run([bin_path, "--version"], capture_output=True, text=True,
+                                 timeout=5, env=clean_subprocess_env())
+            out = (res.stdout + " " + res.stderr).strip() if res.returncode == 0 else ""
+            m = re.search(r'(\d+\.\d+\.\d+(?:-[A-Za-z0-9\._]+)?)', out)
+            inst_v = m.group(1) if m else None
+            # For npm-managed CLIs, also check installed package.json across Node prefixes
+            # in case a newer global install lives under keg-only node@XX while an older binary is in /opt/homebrew/bin
+            if entry["kind"] == "npm":
+                pkg_v = find_npm_pkg_version(entry["target"])
+                if pkg_v and (not inst_v or version_is_newer(inst_v, pkg_v)):
+                    inst_v = pkg_v
+            if not inst_v:
+                continue
+            late_v, status = registry_version(entry["kind"], entry["target"], inst_v, ctx)
+
+            tools.append({
+                "name": entry["display"],
+                "installed": inst_v,
+                "latest": late_v,
+                "status": status,
+                "source": entry["source"],
+                "install_method": "AI CLI",
+                "update_cmd": entry["update_cmd"],
+                "homepage": entry["homepage"],
+                "type": "cli"
+            })
+        except Exception:
+            pass
+
+    return tools
+
+def ai_cli_catalog():
     # (Aligned with the Herdr Agent-Detection Catalog + NPM/PyPI/GitHub Releases)
-    CATALOG = [
+    return [
         {
             "bins": ["claude"],
             "display": "Claude Code (claude)",
@@ -1093,43 +1160,6 @@ def get_ai_cli_tools():
         }
     ]
 
-    for entry in CATALOG:
-        matched_name, bin_path = find_cli_bin(entry["bins"])
-        if not bin_path or matched_name in seen_bins:
-            continue
-        seen_bins.add(matched_name)
-        try:
-            res = subprocess.run([bin_path, "--version"], capture_output=True, text=True,
-                                 timeout=5, env=clean_subprocess_env())
-            out = (res.stdout + " " + res.stderr).strip() if res.returncode == 0 else ""
-            m = re.search(r'(\d+\.\d+\.\d+(?:-[A-Za-z0-9\._]+)?)', out)
-            inst_v = m.group(1) if m else None
-            # For npm-managed CLIs, also check installed package.json across Node prefixes
-            # in case a newer global install lives under keg-only node@XX while an older binary is in /opt/homebrew/bin
-            if entry["kind"] == "npm":
-                pkg_v = find_npm_pkg_version(entry["target"])
-                if pkg_v and (not inst_v or version_is_newer(inst_v, pkg_v)):
-                    inst_v = pkg_v
-            if not inst_v:
-                continue
-            late_v, status = registry_version(entry["kind"], entry["target"], inst_v, ctx)
-
-            tools.append({
-                "name": entry["display"],
-                "installed": inst_v,
-                "latest": late_v,
-                "status": status,
-                "source": entry["source"],
-                "install_method": "AI CLI",
-                "update_cmd": entry["update_cmd"],
-                "homepage": entry["homepage"],
-                "type": "cli"
-            })
-        except Exception:
-            pass
-
-    return tools
-
 def get_pipx_tools():
     print("Checking Python (pipx) tools...")
     listing = command_json(["pipx", "list", "--json"], 15)
@@ -1142,7 +1172,7 @@ def get_pipx_tools():
             version = info["metadata"]["main_package"]["package_version"]
         except (TypeError, KeyError):
             continue
-        if isinstance(version, str):
+        if isinstance(version, str) and PYTHON_PACKAGE.fullmatch(name):
             tools.append(python_tool(name, version, "Pipx", context))
     return tools
 
@@ -1477,9 +1507,9 @@ def run_scan():
             if count is not None:
                 write_local_json(USAGE_FILE, {"scan_count": count + 1})
             return data
-        except OSError:
+        except (OSError, ValueError, RecursionError, http.client.HTTPException, subprocess.SubprocessError):
             scan_failed = True
-            print("Could not read applications or save local scan state.")
+            print("Could not read applications, check updates or save local scan state.")
             return None
         finally:
             is_scanning = False
@@ -1672,6 +1702,7 @@ def _run_scan_impl():
 
     for item, bundle_path in app_bundles:
         name_clean = item[:-4]
+        launch = {"launch_name": name_clean, "launch_folder": os.path.relpath(os.path.dirname(bundle_path), apps_dir)}
         plist_path = os.path.join(bundle_path, "Contents", "Info.plist")
         wrapper_plist_path = os.path.join(bundle_path, "WrappedBundle", "Info.plist")
         wrapper_itunes_path = os.path.join(bundle_path, "Wrapper", "iTunesMetadata.plist")
@@ -1711,7 +1742,7 @@ def _run_scan_impl():
             try:
                 with open(wrapper_itunes_path, 'rb') as f:
                     itunes_pl = plistlib.load(f)
-                    if itunes_pl.get("itemId"):
+                    if re.fullmatch(r"[1-9][0-9]*", str(itunes_pl.get("itemId"))):
                         wrapper_mas_id = str(itunes_pl.get("itemId"))
                     if installed_ver == "Unknown" and itunes_pl.get("bundleShortVersionString"):
                         installed_ver = str(itunes_pl.get("bundleShortVersionString"))
@@ -1745,7 +1776,7 @@ def _run_scan_impl():
             
             report_data.append({
                 "name": display_name,
-                "launch_name": name_clean,
+                **launch,
                 "installed": mas_info["installed"],
                 "latest": mas_info["latest"],
                 "status": status,
@@ -1767,7 +1798,7 @@ def _run_scan_impl():
             mas_homepage = f"macappstore://apps.apple.com/app/id{mas_app_id}" if mas_app_id else "macappstore://showUpdatesPage"
             report_data.append({
                 "name": display_name,
-                "launch_name": name_clean,
+                **launch,
                 "installed": installed_ver,
                 "latest": installed_ver if mas_outdated is not None else "Unknown",
                 "status": "up_to_date" if mas_outdated is not None else "unchecked",
@@ -1805,7 +1836,7 @@ def _run_scan_impl():
                     status = "ignored"
             report_data.append({
                 "name": display_name,
-                "launch_name": name_clean,
+                **launch,
                 "installed": installed_ver,
                 "latest": latest_ver,
                 "status": status,
@@ -1829,7 +1860,7 @@ def _run_scan_impl():
             if latest_ver == "latest":
                 report_data.append({
                     "name": display_name,
-                    "launch_name": name_clean,
+                    **launch,
                     "installed": installed_ver,
                     "latest": "Latest",
                     "status": "up_to_date",
@@ -1946,7 +1977,7 @@ def _run_scan_impl():
 
             report_data.append({
                 "name": display_name,
-                "launch_name": name_clean,
+                **launch,
                 "installed": installed_ver,
                 "latest": latest_ver,
                 "status": status,
@@ -1974,7 +2005,7 @@ def _run_scan_impl():
                         status = "ignored"
             report_data.append({
                 "name": display_name,
-                "launch_name": name_clean,
+                **launch,
                 "installed": installed_ver,
                 "latest": latest_ver,
                 "status": status,
@@ -2002,7 +2033,7 @@ def _run_scan_impl():
                         status = "ignored"
             report_data.append({
                 "name": display_name,
-                "launch_name": name_clean,
+                **launch,
                 "installed": installed_ver,
                 "latest": latest_ver,
                 "status": status,
@@ -2072,7 +2103,7 @@ def _run_scan_impl():
 
             report_data.append({
                 "name": display_name,
-                "launch_name": name_clean,
+                **launch,
                 "installed": installed_ver,
                 "latest": latest_ver,
                 "status": status,
@@ -2134,20 +2165,18 @@ def _run_scan_impl():
 
 def get_macos_update_available():
     try:
-        import plistlib
-        import subprocess
-        output = subprocess.check_output(['plutil', '-convert', 'xml1', '-o', '-', '/Library/Preferences/com.apple.SoftwareUpdate.plist'], stderr=subprocess.DEVNULL, timeout=5)
+        output = subprocess.check_output(['/usr/bin/plutil', '-convert', 'xml1', '-o', '-', '/Library/Preferences/com.apple.SoftwareUpdate.plist'], stderr=subprocess.DEVNULL, timeout=5)
         plist = plistlib.loads(output)
         updates = plist.get('RecommendedUpdates', [])
         for update in updates:
             version = update.get('Display Version') or update.get('Display Name')
             if version:
-                return f'<span class="status-badge status-outdated" style="margin-left: 0.5rem; padding: 0.15rem 0.5rem; font-size: 0.7rem; display: inline-flex; animation: none; vertical-align: middle;">Update Available: {version}</span>'
+                return str(version)
     except Exception:
         pass
     return ''
 
-def get_html_content():
+def get_html_content(csrf_token="", nonce=""):
     total = len(cached_scan_data)
     outdated = sum(1 for x in cached_scan_data if x["status"] == "outdated")
     ignored = sum(1 for x in cached_scan_data if x["status"] == "ignored")
@@ -2157,7 +2186,9 @@ def get_html_content():
     pct = round((healthy / verified_total) * 100, 1) if verified_total > 0 else 0
     stroke_offset = 226 - (226 * pct / 100)
     mac_os_version = platform.mac_ver()[0]
-    mac_os_update_badge = get_macos_update_available()
+    update = get_macos_update_available()
+    mac_os_update_badge = (f'<span class="status-badge status-outdated">Update available: {html.escape(update)}</span>'
+                           if update else "")
 
     template = """<!DOCTYPE html>
 <html lang="en">
@@ -2174,12 +2205,12 @@ def get_html_content():
             --card-bg: rgba(20, 26, 46, 0.4);
             --card-border: rgba(255, 255, 255, 0.08);
             --text-primary: #f8fafc;
-            --text-secondary: #94a3b8;
-            --accent-green: #10b981;
+            --text-secondary: #bac8dd;
+            --accent-green: #54e7b7;
             --accent-green-glow: rgba(16, 185, 129, 0.15);
-            --accent-red: #f43f5e;
+            --accent-red: #ff99ad;
             --accent-red-glow: rgba(244, 63, 94, 0.15);
-            --accent-blue: #3b82f6;
+            --accent-blue: #93c5fd;
             --accent-purple: #8b5cf6;
         }
 
@@ -2251,7 +2282,7 @@ def get_html_content():
 
         /* Refresh Button */
         .refresh-btn {
-            background: linear-gradient(135deg, var(--accent-blue) 0%, var(--accent-purple) 100%);
+            background: linear-gradient(135deg, #245bc4, #6538b7);
             border: none;
             color: white;
             padding: 0.65rem 1.4rem;
@@ -2324,7 +2355,7 @@ def get_html_content():
             border-color: rgba(255, 255, 255, 0.15);
         }
 
-        .stat-info h3 {
+        .stat-info h2 {
             color: var(--text-secondary);
             font-size: 0.9rem;
             font-weight: 500;
@@ -2484,7 +2515,6 @@ def get_html_content():
 
         .search-input:focus {
             border-color: var(--accent-blue);
-            outline: none;
             box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.15);
         }
 
@@ -2541,7 +2571,9 @@ def get_html_content():
             table-layout: fixed;
         }
 
+        .table-hint { display: none; }
         @media (max-width: 900px) {
+            .table-hint { display: block; color: var(--text-secondary); margin-bottom: 1rem; }
             .table-responsive {
                 overflow-x: auto;
             }
@@ -2679,7 +2711,6 @@ def get_html_content():
         .status-outdated {
             background: var(--accent-red-glow);
             color: var(--accent-red);
-            animation: pulse-border 2s infinite;
         }
 
         .source-tag {
@@ -2721,6 +2752,10 @@ def get_html_content():
             min-width: 0;
         }
 
+        .row-actions { display: flex; gap: 0.35rem; flex-wrap: wrap; flex: 1; }
+        .app-name-text a { color: inherit; text-underline-offset: 3px; }
+        .report-error { color: #fda4af; background: rgba(244, 63, 94, 0.08); }
+
         .custom-tooltip-wrapper {
             display: inline-flex;
             align-items: center;
@@ -2732,12 +2767,13 @@ def get_html_content():
             display: inline-flex;
             align-items: center;
             justify-content: center;
-            width: 14px;
-            height: 14px;
+            width: 26px;
+            height: 26px;
+            border: 1px solid #94a3b8;
             border-radius: 50%;
             background: rgba(255, 255, 255, 0.15);
             color: var(--text-primary);
-            font-size: 9px;
+            font-size: 14px;
             font-weight: bold;
             cursor: pointer;
             transition: background 0.2s;
@@ -2757,14 +2793,14 @@ def get_html_content():
             border: 1px solid rgba(255,255,255,0.1);
             position: absolute;
             z-index: 100;
-            bottom: calc(100% + 8px);
+            bottom: 100%;
             left: 50%;
             transform: translateX(-50%);
             width: max-content;
             max-width: 280px;
             white-space: normal;
             font-size: 0.75rem;
-            pointer-events: none;
+            overflow-wrap: anywhere;
             box-shadow: 0 4px 12px rgba(0,0,0,0.5);
             font-family: monospace;
         }
@@ -2794,17 +2830,56 @@ def get_html_content():
             margin-left: 0;
         }
 
-        .custom-tooltip-wrapper:hover .tooltip-popup {
+        .custom-tooltip-wrapper:is(:hover, :focus-within):not(.dismissed) .tooltip-popup {
             display: block;
         }
 
-        @keyframes pulse-border {
-            0%, 100% {
-                box-shadow: 0 0 0 0 rgba(244, 63, 94, 0.2);
-            }
-            50% {
-                box-shadow: 0 0 0 4px rgba(244, 63, 94, 0);
-            }
+        .skip-link {
+            position: absolute;
+            top: -10rem;
+            padding: 0.6rem;
+            background: var(--bg-color);
+            color: white;
+            z-index: 1;
+        }
+
+        .skip-link:focus { top: 0.5rem; }
+        .title-area .status-badge { margin-left: 0.5rem; vertical-align: middle; }
+        :focus-visible { outline: 3px solid #fde047; outline-offset: 3px; }
+        button, .btn { min-height: 26px; }
+        input::placeholder, textarea::placeholder { color: var(--text-secondary); }
+        .search-input, select#sortSelect, #licenseKeyInput, #ueErrorNotes { border-color: #8496b0 !important; }
+        .sort-btn {
+            cursor: pointer;
+            font: inherit;
+            color: inherit;
+            text-transform: inherit;
+            letter-spacing: inherit;
+            background: transparent;
+            border: 0;
+        }
+        .btn.active { text-decoration: underline; text-underline-offset: 3px; }
+        .header-actions, .history-item, .action-cell { flex-wrap: wrap; }
+        .status-badge, th, .version-token, .source-tag { white-space: normal; overflow-wrap: anywhere; }
+        #scanStatus:not(:empty), #resultCount { margin-bottom: 1rem; color: var(--text-secondary); }
+        #resultCount { font-size: 0.9rem; }
+        dialog {
+            margin: auto;
+            color: var(--text-primary);
+            background: transparent;
+            border: 0;
+            max-width: 96vw;
+            max-height: 90vh;
+            overflow-wrap: anywhere;
+        }
+        dialog::backdrop { background: rgba(0, 0, 0, 0.82); backdrop-filter: blur(6px); }
+        dialog > div { max-width: 100% !important; }
+        dialog .btn { min-width: 0; }
+        dialog label { display: block; margin-bottom: 0.5rem; }
+        #browserModalVersionPill { white-space: normal !important; }
+
+        @media (prefers-reduced-motion: reduce) {
+            *, *::before, *::after { animation: none !important; transition: none !important; }
         }
 
         @media (max-width: 768px) {
@@ -2819,6 +2894,13 @@ def get_html_content():
                 flex-direction: column;
                 align-items: stretch;
             }
+            .dashboard-main, dialog > div { padding: 1rem !important; }
+            .stat-card { padding: 1.25rem; }
+            .container { overflow-wrap: anywhere; }
+            .controls > div, .header-actions, .title-area { min-width: 0; max-width: 100%; }
+            .controls select { min-width: 0; max-width: 100%; }
+            .controls > div > div, dialog div { flex-wrap: wrap; }
+            dialog .btn { flex-basis: 10rem !important; }
             .search-wrapper {
                 max-width: 100%;
             }
@@ -2826,7 +2908,8 @@ def get_html_content():
     </style>
 </head>
 <body>
-    <div class="container">
+    <a href="#results" class="skip-link">Skip to applications</a>
+    <main class="container">
         <div style="text-align: right; font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 0.5rem;">
             Need help? Contact <a href="mailto:appsupport@liederdigital.com" style="color: inherit; text-decoration: underline;">appsupport@liederdigital.com</a>
         </div>
@@ -2834,39 +2917,41 @@ def get_html_content():
             <div class="title-area">
                 <div style="display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; margin-bottom: 0.25rem;">
                     <h1 style="margin-bottom: 0;">App Mechanic</h1>
-                    <button onclick="openSelfUpdateModal()" title="View version &amp; how to update App Mechanic" style="background: rgba(59, 130, 246, 0.14); border: 1px solid rgba(59, 130, 246, 0.35); color: #93c5fd; padding: 0.28rem 0.7rem; border-radius: 999px; font-size: 0.82rem; font-weight: 600; font-family: monospace; cursor: pointer; display: inline-flex; align-items: center; gap: 0.35rem; transition: all 0.2s;">
+                    <button data-about title="View version &amp; how to update App Mechanic" style="background: rgba(59, 130, 246, 0.14); border: 1px solid rgba(59, 130, 246, 0.35); color: #93c5fd; padding: 0.28rem 0.7rem; border-radius: 999px; font-size: 0.82rem; font-weight: 600; font-family: monospace; cursor: pointer; display: inline-flex; align-items: center; gap: 0.35rem; transition: all 0.2s;">
                         <span>v{{APP_VERSION}}</span>
                         <span style="opacity: 0.75; font-family: sans-serif; font-size: 0.75rem;">ℹ️ How to Update</span>
                     </button>
-                    <button id="header-update-pill" onclick="openSelfUpdateModal()" style="display: none; background: rgba(244, 63, 94, 0.18); border: 1px solid rgba(244, 63, 94, 0.5); color: #fda4af; padding: 0.28rem 0.75rem; border-radius: 999px; font-size: 0.8rem; font-weight: 600; cursor: pointer; align-items: center; gap: 0.35rem;">
+                    <button id="header-update-pill" data-about style="display: none; background: rgba(244, 63, 94, 0.18); border: 1px solid rgba(244, 63, 94, 0.5); color: #fda4af; padding: 0.28rem 0.75rem; border-radius: 999px; font-size: 0.8rem; font-weight: 600; cursor: pointer; align-items: center; gap: 0.35rem;">
                         <span>🔴 Update Available (<span id="header-latest-ver">New</span>) — How to Update</span>
                     </button>
                 </div>
-                <p>Track updates and versions of all your applications | macOS {{MAC_OS}}{{MAC_OS_UPDATE_BADGE}}</p>
+                <p>Track updates and versions of all your applications | macOS <span id="macVersion">{{MAC_OS}}</span>{{MAC_OS_UPDATE_BADGE}}</p>
             </div>
             <div class="header-actions">
                 <div class="scan-time">
                     <span>⚡</span> Last Scanned: <span id="lblScanTime">Loading...</span>
                 </div>
-                <button id="btnRefresh" class="refresh-btn" onclick="triggerRefresh()">
+                <button id="btnRefresh" class="refresh-btn">
                     <span class="btn-icon">🔄</span>
                     <span class="spinner"></span>
                     <span>Scan Now</span>
                 </button>
-                <button id="btnQuit" class="btn" style="background: rgba(244, 63, 94, 0.1); border-color: rgba(244, 63, 94, 0.3); color: var(--accent-red); display: flex; align-items: center; gap: 0.5rem;" onclick="quitServer()">
+                <button id="btnQuit" class="btn" style="background: rgba(244, 63, 94, 0.1); border-color: rgba(244, 63, 94, 0.3); color: var(--accent-red); display: flex; align-items: center; gap: 0.5rem;" data-quit>
                     <span>🛑 Quit</span>
                 </button>
             </div>
         </header>
 
+        <p id="scanStatus" role="status"></p>
+
         <!-- Stats Section -->
         <div class="stats-grid">
             <div class="stat-card">
                 <div class="stat-info">
-                    <h3>Overall Status</h3>
+                    <h2>Overall Status</h2>
                     <div class="stat-value" id="lblOverallPct">{{PCT}}%</div>
                 </div>
-                <div class="stat-progress-ring">
+                <div class="stat-progress-ring" aria-hidden="true">
                     <svg width="80" height="80">
                         <circle class="progress-ring-circle-bg" cx="40" cy="40" r="36" />
                         <circle class="progress-ring-circle" id="progressRingCircle" cx="40" cy="40" r="36" />
@@ -2877,30 +2962,30 @@ def get_html_content():
 
             <div class="stat-card">
                 <div class="stat-info">
-                    <h3>Up To Date</h3>
+                    <h2>Up To Date</h2>
                     <div class="stat-value" id="lblUpToDateCount" style="color: var(--accent-green);">{{UP_TO_DATE}}</div>
                 </div>
-                <div class="stat-icon icon-up-to-date">
+                <div aria-hidden="true" class="stat-icon icon-up-to-date">
                     <span>🟢</span>
                 </div>
             </div>
 
             <div class="stat-card">
                 <div class="stat-info">
-                    <h3>Updates Pending</h3>
+                    <h2>Updates Pending</h2>
                     <div class="stat-value" id="lblOutdatedCount" style="color: var(--accent-red);">{{OUTDATED}}</div>
                 </div>
-                <div class="stat-icon icon-outdated">
+                <div aria-hidden="true" class="stat-icon icon-outdated">
                     <span>🔴</span>
                 </div>
             </div>
 
             <div class="stat-card">
                 <div class="stat-info">
-                    <h3>Ignored</h3>
+                    <h2>Ignored</h2>
                     <div class="stat-value" id="lblIgnoredCount" style="color: #eab308;">{{IGNORED}}</div>
                 </div>
-                <div class="stat-icon" style="background: rgba(234, 179, 8, 0.1); color: #eab308; width: 48px; height: 48px; border-radius: 12px; display: flex; align-items: center; justify-content: center; font-size: 1.5rem;">
+                <div aria-hidden="true" class="stat-icon" style="background: rgba(234, 179, 8, 0.1); color: #eab308; width: 48px; height: 48px; border-radius: 12px; display: flex; align-items: center; justify-content: center; font-size: 1.5rem;">
                     <span>🟡</span>
                 </div>
             </div>
@@ -2908,42 +2993,44 @@ def get_html_content():
 
         <!-- History Section -->
         <div class="history-panel">
-            <h3 class="history-header">Recent Scan History</h3>
-            <div class="history-list" id="historyList">
+            <h2 class="history-header">Recent Scan History</h2>
+            <div class="history-list" id="historyList" role="region" aria-label="Recent scans" tabindex="0">
                 <!-- Populated by JS -->
             </div>
         </div>
 
         <!-- Main Section -->
-        <div class="dashboard-main">
+        <section id="results" tabindex="-1" class="dashboard-main" aria-label="Applications">
             <div class="controls">
                 <div class="search-wrapper">
-                    <span class="search-icon">🔍</span>
+                    <span class="search-icon" aria-hidden="true">🔍</span>
                     <input type="text" id="searchInput" aria-label="Search applications" class="search-input" placeholder="Search applications...">
                 </div>
                 <div style="display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap;">
                     <div style="display: flex; align-items: center; gap: 0.4rem;">
                         <label for="sortSelect" style="font-size: 0.8rem; color: var(--text-secondary); white-space: nowrap;">Sort by:</label>
-                        <select id="sortSelect" onchange="changeSortMode(this.value)" style="background: rgba(15, 23, 42, 0.75); border: 1px solid var(--card-border); color: var(--text-primary); padding: 0.55rem 0.75rem; border-radius: 10px; font-size: 0.82rem; font-family: inherit; cursor: pointer;">
+                        <select id="sortSelect" style="background: rgba(15, 23, 42, 0.75); border: 1px solid var(--card-border); color: var(--text-primary); padding: 0.55rem 0.75rem; border-radius: 10px; font-size: 0.82rem; font-family: inherit; cursor: pointer;">
                             <option value="default">Default (CLI First)</option>
                             <option value="method">Install / Update Type</option>
                             <option value="status">Status (Outdated First)</option>
                             <option value="name">Application Name (A–Z)</option>
                         </select>
                     </div>
-                    <div class="filter-buttons">
-                        <button class="btn active" id="btnAll" onclick="filterApps('all')">All Apps</button>
-                        <button class="btn" id="btnOutdated" onclick="filterApps('outdated')">Outdated</button>
-                        <button class="btn" id="btnUpToDate" onclick="filterApps('up_to_date')">Up to Date</button>
-                        <button class="btn" id="btnUnchecked" onclick="filterApps('unchecked')" style="display: none;">Not Verified</button>
-                        <button class="btn" id="btnIgnored" onclick="filterApps('ignored')">Ignored</button>
-                        <button class="btn" id="btnFalseAlarm" onclick="filterApps('false_alarm')">False Alarms</button>
+                    <div class="filter-buttons" role="group" aria-label="Filter by status">
+                        <button class="btn active" id="btnAll" data-filter="all" aria-pressed="true">All Apps</button>
+                        <button class="btn" id="btnOutdated" data-filter="outdated" aria-pressed="false">Outdated</button>
+                        <button class="btn" id="btnUpToDate" data-filter="up_to_date" aria-pressed="false">Up to Date</button>
+                        <button class="btn" id="btnUnchecked" data-filter="unchecked" aria-pressed="false" style="display: none;">Not Verified</button>
+                        <button class="btn" id="btnIgnored" data-filter="ignored" aria-pressed="false">Ignored</button>
+                        <button class="btn" id="btnFalseAlarm" data-filter="false_alarm" aria-pressed="false">False Alarms</button>
                     </div>
                 </div>
             </div>
 
+            <p id="resultCount" role="status"></p>
+            <p class="table-hint">Scroll the table sideways for versions and actions.</p>
             <div class="table-responsive" tabindex="0" role="region" aria-label="Application updates">
-                <table id="appsTable">
+                <table id="appsTable" aria-label="Scanned applications and updates">
                     <colgroup>
                         <col style="width: 23%;">
                         <col style="width: 14%;">
@@ -2953,11 +3040,11 @@ def get_html_content():
                     </colgroup>
                     <thead>
                         <tr>
-                            <th style="cursor: pointer; user-select: none;" onclick="toggleHeaderSort('name')" title="Click to sort by Application Name">Application <span id="sortIcon-name" style="opacity: 0.45;">↕</span></th>
-                            <th style="cursor: pointer; user-select: none;" onclick="toggleHeaderSort('status')" title="Click to sort by Update Status">Status <span id="sortIcon-status" style="opacity: 0.45;">↕</span></th>
-                            <th>Versions</th>
-                            <th style="cursor: pointer; user-select: none;" onclick="toggleHeaderSort('method')" title="Click to group &amp; sort by Install / Update Type">Install Method <span id="sortIcon-method" style="opacity: 0.45;">↕</span></th>
-                            <th>Actions</th>
+                            <th scope="col"><button class="sort-btn" data-sort="name">Application <span aria-hidden="true" id="sortIcon-name">↕</span></button></th>
+                            <th scope="col"><button class="sort-btn" data-sort="status">Status <span aria-hidden="true" id="sortIcon-status">↕</span></button></th>
+                            <th scope="col">Versions</th>
+                            <th scope="col"><button class="sort-btn" data-sort="method">Install Method <span aria-hidden="true" id="sortIcon-method">↕</span></button></th>
+                            <th scope="col">Actions</th>
                         </tr>
                     </thead>
                     <tbody id="appsTableBody">
@@ -2965,37 +3052,23 @@ def get_html_content():
                     </tbody>
                 </table>
             </div>
-        </div>
+        </section>
 
         <footer style="margin-top: 3rem; border-top: 1px solid rgba(255, 255, 255, 0.05); padding-top: 1.5rem; display: flex; justify-content: center; text-align: center; color: var(--text-secondary); font-size: 0.8rem; padding-bottom: 2rem;">
             <div style="line-height: 1.8;">
                 © 2026 Lieder Digital, LLC. All rights reserved. <br>
-                <a href="https://appmechanic.dev?utm_source=app_mechanic_macos&utm_medium=desktop_app&utm_campaign=footer_link" target="_blank" style="color: inherit; text-decoration: underline;">App Mechanic</a> v{{APP_VERSION}} · <a href="#" onclick="openSelfUpdateModal(); return false;" style="color: #93c5fd; text-decoration: underline;">How to Update</a> <span id="app-update-notice" style="display: none; color: var(--accent-red); margin-left: 0.5rem; font-weight: 500;">(Update Available! <a id="app-update-link" href="#" onclick="openSelfUpdateModal(); return false;" style="color: var(--accent-red); text-decoration: underline;">Download &amp; Instructions</a>)</span>
+                <a href="https://appmechanic.dev?utm_source=app_mechanic_macos&utm_medium=desktop_app&utm_campaign=footer_link" target="_blank" rel="noopener noreferrer" style="color: inherit; text-decoration: underline;">App Mechanic</a> v{{APP_VERSION}} · <a href="#" data-about style="color: #93c5fd; text-decoration: underline;">How to Update</a> <span id="app-update-notice" style="display: none; color: var(--accent-red); margin-left: 0.5rem; font-weight: 500;">(Update Available! <a id="app-update-link" href="#" data-about style="color: var(--accent-red); text-decoration: underline;">Download &amp; Instructions</a>)</span>
             </div>
         </footer>
-    </div>
-
-    <!-- Initial Scan Progress Overlay -->
-    <div id="initialScanModal" style="display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(11, 15, 25, 0.88); z-index: 1200; align-items: center; justify-content: center; backdrop-filter: blur(8px);">
-        <div style="background: rgba(20, 26, 46, 0.95); border: 1px solid rgba(59, 130, 246, 0.45); padding: 2.25rem 2rem; border-radius: 18px; width: 460px; max-width: 92%; text-align: center; box-shadow: 0 24px 60px rgba(0,0,0,0.7);">
-            <div style="width: 48px; height: 48px; border: 3px solid rgba(59, 130, 246, 0.25); border-top-color: var(--accent-blue); border-radius: 50%; margin: 0 auto 1.25rem auto; animation: spin 0.85s linear infinite;"></div>
-            <h2 style="margin: 0 0 0.6rem 0; color: var(--text-primary); font-size: 1.35rem;">App Mechanic is Scanning Your Mac...</h2>
-            <p style="color: var(--text-secondary); font-size: 0.92rem; line-height: 1.55; margin-bottom: 1rem;">
-                Hang tight! We're inspecting your installed applications, Mac App Store receipts, Homebrew Casks, and developer tools.
-            </p>
-            <div style="background: rgba(59, 130, 246, 0.1); border: 1px solid rgba(59, 130, 246, 0.25); border-radius: 10px; padding: 0.7rem 0.9rem; font-size: 0.82rem; color: #93c5fd; line-height: 1.45;">
-                ⏱️ Depending on how many apps you have installed, this initial scan usually takes <strong>10–30 seconds</strong>. This page will update automatically as soon as it finishes!
-            </div>
-        </div>
-    </div>
+    </main>
 
     <!-- App Mechanic Self-Update & Version Guide Modal -->
-    <div id="selfUpdateModal" style="display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.82); z-index: 1000; align-items: center; justify-content: center; backdrop-filter: blur(6px);">
+    <dialog id="selfUpdateModal" aria-labelledby="selfUpdateModalTitle">
         <div style="background: var(--bg-color); border: 1px solid rgba(59, 130, 246, 0.4); padding: 2rem; border-radius: 16px; width: 520px; max-width: 92%; text-align: left; box-shadow: 0 20px 50px rgba(0,0,0,0.6);">
             <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.75rem;">
                 <div style="display: flex; align-items: center; gap: 0.6rem;">
                     <span style="font-size: 1.4rem;">🔧</span>
-                    <h2 style="margin: 0; color: var(--text-primary); font-size: 1.3rem;">About &amp; How to Update App Mechanic</h2>
+                    <h2 id="selfUpdateModalTitle" tabindex="-1" autofocus style="margin: 0; color: var(--text-primary); font-size: 1.3rem;">About &amp; How to Update App Mechanic</h2>
                 </div>
                 <span style="background: rgba(59, 130, 246, 0.15); border: 1px solid rgba(59, 130, 246, 0.35); color: #93c5fd; padding: 0.25rem 0.65rem; border-radius: 999px; font-family: monospace; font-size: 0.82rem; font-weight: 600;">v{{APP_VERSION}}</span>
             </div>
@@ -3022,23 +3095,23 @@ def get_html_content():
             </div>
             <div style="display: flex; flex-direction: column; gap: 0.6rem;">
                 <div style="display: flex; gap: 0.6rem;">
-                    <a id="selfUpdateDownloadBtn" href="https://github.com/liederdigital/app-mechanic/releases/latest" target="_blank" class="btn" style="flex: 1.3; text-align: center; text-decoration: none; background: var(--accent-blue); border-color: var(--accent-blue); color: white; font-weight: 600;">⬇️ Download Latest Release (.zip)</a>
-                    <button onclick="quitServer()" class="btn" style="flex: 1; background: rgba(244, 63, 94, 0.15); border-color: rgba(244, 63, 94, 0.4); color: #fda4af; font-weight: 600;">🛑 Quit App Mechanic Now</button>
+                    <a id="selfUpdateDownloadBtn" href="https://github.com/liederdigital/app-mechanic/releases/latest" target="_blank" rel="noopener noreferrer" class="btn" style="flex: 1.3; text-align: center; text-decoration: none; background: #245bc4; border-color: var(--accent-blue); color: white; font-weight: 600;">⬇️ Download Latest Release (.zip)</a>
+                    <button data-quit class="btn" style="flex: 1; background: rgba(244, 63, 94, 0.15); border-color: rgba(244, 63, 94, 0.4); color: #fda4af; font-weight: 600;">🛑 Quit App Mechanic Now</button>
                 </div>
                 <div style="display: flex; gap: 0.6rem;">
-                    <button onclick="document.getElementById('selfUpdateModal').style.display='none'" class="btn" style="flex: 1; background: rgba(255,255,255,0.08); color: white;">Close</button>
+                    <button data-close class="btn" style="flex: 1; background: rgba(255,255,255,0.08); color: white;">Close</button>
                 </div>
             </div>
         </div>
-    </div>
+    </dialog>
 
     <!-- Active Browser Update Guide Modal -->
-    <div id="browserUpdateModal" onclick="if (event.target === this) this.style.display='none'" style="display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.82); z-index: 1000; align-items: center; justify-content: center; backdrop-filter: blur(6px);">
+    <dialog id="browserUpdateModal" aria-labelledby="browserModalTitle">
         <div style="background: var(--bg-color); border: 1px solid rgba(59, 130, 246, 0.4); padding: 2rem; border-radius: 16px; width: 520px; max-width: 92%; text-align: left; box-shadow: 0 20px 50px rgba(0,0,0,0.6);">
             <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; margin-bottom: 0.75rem;">
                 <div style="display: flex; align-items: center; gap: 0.6rem; min-width: 0;">
                     <span style="font-size: 1.4rem;">🌐</span>
-                    <h2 id="browserModalTitle" style="margin: 0; color: var(--text-primary); font-size: 1.28rem;">How to Update Your Browser</h2>
+                    <h2 id="browserModalTitle" tabindex="-1" autofocus style="margin: 0; color: var(--text-primary); font-size: 1.28rem;">How to Update Your Browser</h2>
                 </div>
                 <span id="browserModalVersionPill" style="display: none; background: rgba(244, 63, 94, 0.16); border: 1px solid rgba(244, 63, 94, 0.35); color: #fda4af; padding: 0.25rem 0.65rem; border-radius: 999px; font-family: monospace; font-size: 0.78rem; font-weight: 600; white-space: nowrap;"></span>
             </div>
@@ -3046,42 +3119,43 @@ def get_html_content():
 
             <div id="browserModalUrlBox" style="display: none; background: rgba(15, 23, 42, 0.9); border: 1px solid rgba(59, 130, 246, 0.35); border-radius: 12px; padding: 0.85rem 1rem; margin-bottom: 1rem; align-items: center; justify-content: space-between; gap: 0.75rem;">
                 <code id="browserModalUrlText" style="color: #93c5fd; font-size: 0.92rem; font-weight: 600; overflow-wrap: anywhere;"></code>
-                <button id="browserModalCopyBtn" onclick="copyBrowserUpdateUrl(this)" class="btn" style="background: #245bc4; border-color: var(--accent-blue); color: white; font-weight: 600; padding: 0.45rem 0.9rem; white-space: nowrap;">📋 Copy URL</button>
+                <button id="browserModalCopyBtn" class="btn" style="background: #245bc4; border-color: var(--accent-blue); color: white; font-weight: 600; padding: 0.45rem 0.9rem; white-space: nowrap;">📋 Copy URL</button>
             </div>
 
             <div id="browserModalSteps" style="background: rgba(15, 23, 42, 0.85); border: 1px solid var(--card-border); border-radius: 12px; padding: 1.05rem 1.15rem; margin-bottom: 1.15rem; display: flex; flex-direction: column; gap: 0.8rem; font-size: 0.88rem; line-height: 1.5; color: #e2e8f0;"></div>
 
             <div style="display: flex; flex-direction: column; gap: 0.6rem;">
-                <button id="browserModalSafariBtn" onclick="openMacSoftwareUpdate(this)" class="btn" style="display: none; background: #245bc4; border-color: var(--accent-blue); color: white; font-weight: 600;">⚙️ Open macOS Software Update</button>
-                <button onclick="document.getElementById('browserUpdateModal').style.display='none'" class="btn" style="background: rgba(255,255,255,0.08); color: white;">Close</button>
+                <button id="browserModalSafariBtn" class="btn" style="display: none; background: #245bc4; border-color: var(--accent-blue); color: white; font-weight: 600;">⚙️ Open macOS Software Update</button>
+                <button data-close class="btn" style="background: rgba(255,255,255,0.08); color: white;">Close</button>
             </div>
         </div>
-    </div>
+    </dialog>
 
     <!-- Unlock Modal -->
-    <div id="unlockModal" style="display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.8); z-index: 1000; align-items: center; justify-content: center;">
+    <dialog id="unlockModal" aria-labelledby="unlockModalTitle">
         <div style="background: var(--bg-color); border: 1px solid var(--card-border); padding: 2rem; border-radius: 12px; width: 400px; max-width: 90%; text-align: center;">
-            <h2 style="margin-top: 0; color: var(--text-primary);">Unlock Pro Features</h2>
+            <h2 id="unlockModalTitle" tabindex="-1" autofocus style="margin-top: 0; color: var(--text-primary);">Unlock Pro Features</h2>
             <p style="color: var(--text-secondary); margin-bottom: 1.5rem; font-size: 0.9rem;">
                 App Mechanic includes 5 free scans of your macOS apps. Upgrade to Pro to unlock AI &amp; CLI tool scanning (Claude Code, Grok, Meta Muse, Vibe, OpenClaw, Homebrew, NPM, uv), one-click app launching, and release ignoring.
             </p>
+            <label for="licenseKeyInput">Gumroad license key</label>
             <input type="password" autocomplete="off" id="licenseKeyInput" aria-label="Gumroad license key" placeholder="Enter Gumroad License Key" style="width: 100%; padding: 0.8rem; border-radius: 6px; border: 1px solid var(--card-border); background: var(--card-bg); color: white; margin-bottom: 1rem; box-sizing: border-box;">
             <div style="display: flex; gap: 1rem; justify-content: center;">
-                <button onclick="document.getElementById('unlockModal').style.display='none'" class="btn" style="flex: 1;">Cancel</button>
-                <button onclick="activateLicense()" id="btnActivate" class="btn" style="flex: 1; background: var(--accent-blue); color: white; border-color: var(--accent-blue);">Activate</button>
+                <button data-close class="btn" style="flex: 1;">Cancel</button>
+                <button id="btnActivate" class="btn" style="flex: 1; background: #245bc4; color: white; border-color: var(--accent-blue);">Activate</button>
             </div>
             <div style="margin-top: 1rem;">
-                <a href="https://store.liederdigital.com/l/appmechanic" target="_blank" style="color: var(--accent-blue); text-decoration: none; font-size: 0.85rem;">Purchase a Pro License →</a>
+                <a href="https://store.liederdigital.com/l/appmechanic" target="_blank" rel="noopener noreferrer" style="color: var(--accent-blue); text-decoration: none; font-size: 0.85rem;">Purchase a Pro License →</a>
             </div>
         </div>
-    </div>
+    </dialog>
 
     <!-- False Alarm & Inaccuracy Report Modal -->
-    <div id="falseAlarmModal" style="display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.82); z-index: 1000; align-items: center; justify-content: center; backdrop-filter: blur(6px);">
+    <dialog id="falseAlarmModal" aria-labelledby="falseAlarmModalTitle">
         <div style="background: var(--bg-color); border: 1px solid rgba(168, 85, 247, 0.35); padding: 2rem; border-radius: 16px; width: 480px; max-width: 92%; text-align: left; box-shadow: 0 20px 50px rgba(0,0,0,0.6);">
             <div style="display: flex; align-items: center; gap: 0.6rem; margin-bottom: 0.5rem;">
                 <span style="font-size: 1.4rem;">🚩</span>
-                <h2 style="margin: 0; color: var(--text-primary); font-size: 1.3rem;">Marked as False Alarm</h2>
+                <h2 id="falseAlarmModalTitle" tabindex="-1" autofocus style="margin: 0; color: var(--text-primary); font-size: 1.3rem;">Marked as False Alarm</h2>
             </div>
             <p style="color: var(--text-secondary); margin-bottom: 1rem; font-size: 0.88rem; line-height: 1.5;">
                 <strong id="faModalAppName" style="color: var(--text-primary);">App</strong> is now flagged locally as a <strong>False Alarm</strong> and counted as healthy in your system score (even if the upstream catalog bumps versions again). Want to send these mismatch details so we can refine the scanner?
@@ -3089,53 +3163,56 @@ def get_html_content():
             <pre id="faDiagnosticBox" style="background: rgba(15, 23, 42, 0.85); border: 1px solid var(--card-border); border-radius: 10px; padding: 0.85rem 1rem; color: #cbd5e1; font-family: monospace; font-size: 0.78rem; line-height: 1.55; overflow-x: auto; margin-bottom: 1.25rem; white-space: pre-wrap;"></pre>
             <div style="display: flex; flex-direction: column; gap: 0.6rem;">
                 <div style="display: flex; gap: 0.6rem;">
-                    <a id="faGithubBtn" href="#" target="_blank" class="btn" style="flex: 1; text-align: center; text-decoration: none; background: rgba(168, 85, 247, 0.18); border-color: rgba(168, 85, 247, 0.45); color: #e9d5ff; font-weight: 600;">🐙 Report on GitHub</a>
+                    <a id="faGithubBtn" href="#" target="_blank" rel="noopener noreferrer" class="btn" style="flex: 1; text-align: center; text-decoration: none; background: rgba(168, 85, 247, 0.18); border-color: rgba(168, 85, 247, 0.45); color: #e9d5ff; font-weight: 600;">🐙 Report on GitHub</a>
                     <a id="faEmailBtn" href="#" class="btn" style="flex: 1; text-align: center; text-decoration: none; background: rgba(59, 130, 246, 0.18); border-color: rgba(59, 130, 246, 0.45); color: #bfdbfe; font-weight: 600;">✉️ Report via Email</a>
                 </div>
                 <div style="display: flex; gap: 0.6rem;">
-                    <button onclick="copyFalseAlarmDiag(this)" class="btn" style="flex: 1;">📋 Copy Diagnostics</button>
-                    <button onclick="document.getElementById('falseAlarmModal').style.display='none'" class="btn" style="flex: 1; background: rgba(255,255,255,0.08); color: white;">Done</button>
+                    <button id="copyFalseAlarmDiagBtn" class="btn" style="flex: 1;">📋 Copy Diagnostics</button>
+                    <button data-close class="btn" style="flex: 1; background: rgba(255,255,255,0.08); color: white;">Done</button>
                 </div>
             </div>
         </div>
-    </div>
+    </dialog>
 
     <!-- Update Error / Issue Report Modal -->
-    <div id="updateErrorModal" style="display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.82); z-index: 1000; align-items: center; justify-content: center; backdrop-filter: blur(6px);">
+    <dialog id="updateErrorModal" aria-labelledby="updateErrorModalTitle">
         <div style="background: var(--bg-color); border: 1px solid rgba(244, 63, 94, 0.4); padding: 2rem; border-radius: 16px; width: 520px; max-width: 92%; text-align: left; box-shadow: 0 20px 50px rgba(0,0,0,0.6);">
             <div style="display: flex; align-items: center; gap: 0.6rem; margin-bottom: 0.5rem;">
                 <span style="font-size: 1.4rem;">⚠️</span>
-                <h2 style="margin: 0; color: var(--text-primary); font-size: 1.3rem;">Report Update / App Error</h2>
+                <h2 id="updateErrorModalTitle" tabindex="-1" autofocus style="margin: 0; color: var(--text-primary); font-size: 1.3rem;">Report Update / App Error</h2>
             </div>
             <p style="color: var(--text-secondary); margin-bottom: 0.9rem; font-size: 0.88rem; line-height: 1.5;">
                 Log or report an update error for <strong id="ueModalAppName" style="color: var(--text-primary);">App</strong>. Paste any terminal output or error details below:
             </p>
-            <textarea id="ueErrorNotes" rows="4" placeholder="Paste terminal error output or describe what went wrong (e.g. env: node: No such file or directory)..." oninput="refreshUpdateErrorLinks()" style="width: 100%; background: rgba(15, 23, 42, 0.9); border: 1px solid var(--card-border); border-radius: 10px; padding: 0.75rem; color: var(--text-primary); font-family: monospace; font-size: 0.78rem; line-height: 1.45; margin-bottom: 0.85rem; resize: vertical;"></textarea>
-            <pre id="ueDiagnosticBox" style="background: rgba(15, 23, 42, 0.85); border: 1px solid var(--card-border); border-radius: 10px; padding: 0.85rem 1rem; color: #cbd5e1; font-family: monospace; font-size: 0.76rem; line-height: 1.5; overflow-x: auto; max-height: 170px; overflow-y: auto; margin-bottom: 1.15rem; white-space: pre-wrap;"></pre>
+            <label for="ueErrorNotes">Error details</label>
+            <textarea id="ueErrorNotes" rows="4" placeholder="Paste terminal error output or describe what went wrong (e.g. env: node: No such file or directory)..." style="width: 100%; background: rgba(15, 23, 42, 0.9); border: 1px solid var(--card-border); border-radius: 10px; padding: 0.75rem; color: var(--text-primary); font-family: monospace; font-size: 0.78rem; line-height: 1.45; margin-bottom: 0.85rem; resize: vertical;"></textarea>
+            <pre tabindex="0" role="region" aria-label="Error report preview" id="ueDiagnosticBox" style="background: rgba(15, 23, 42, 0.85); border: 1px solid var(--card-border); border-radius: 10px; padding: 0.85rem 1rem; color: #cbd5e1; font-family: monospace; font-size: 0.76rem; line-height: 1.5; overflow-x: auto; max-height: 170px; overflow-y: auto; margin-bottom: 1.15rem; white-space: pre-wrap;"></pre>
             <div style="display: flex; flex-direction: column; gap: 0.6rem;">
                 <div style="display: flex; gap: 0.6rem;">
-                    <button id="ueLogLocalBtn" onclick="saveUpdateErrorLocal(this)" class="btn" style="flex: 1; background: rgba(244, 63, 94, 0.18); border-color: rgba(244, 63, 94, 0.45); color: #fecdd3; font-weight: 600;">📝 Log Error Locally</button>
-                    <button onclick="copyUpdateErrorDiag(this)" class="btn" style="flex: 1;">📋 Copy Error Report</button>
+                    <button id="ueLogLocalBtn" class="btn" style="flex: 1; background: rgba(244, 63, 94, 0.18); border-color: rgba(244, 63, 94, 0.45); color: #fecdd3; font-weight: 600;">📝 Log Error Locally</button>
+                    <button id="copyUpdateErrorDiagBtn" class="btn" style="flex: 1;">📋 Copy Error Report</button>
                 </div>
                 <div style="display: flex; gap: 0.6rem;">
-                    <a id="ueGithubBtn" href="#" target="_blank" class="btn" style="flex: 1; text-align: center; text-decoration: none; background: rgba(168, 85, 247, 0.18); border-color: rgba(168, 85, 247, 0.45); color: #e9d5ff; font-weight: 600;">🐙 Report on GitHub</a>
+                    <a id="ueGithubBtn" href="#" target="_blank" rel="noopener noreferrer" class="btn" style="flex: 1; text-align: center; text-decoration: none; background: rgba(168, 85, 247, 0.18); border-color: rgba(168, 85, 247, 0.45); color: #e9d5ff; font-weight: 600;">🐙 Report on GitHub</a>
                     <a id="ueEmailBtn" href="#" class="btn" style="flex: 1; text-align: center; text-decoration: none; background: rgba(59, 130, 246, 0.18); border-color: rgba(59, 130, 246, 0.45); color: #bfdbfe; font-weight: 600;">✉️ Report via Email</a>
                 </div>
                 <div style="display: flex; gap: 0.6rem;">
-                    <button onclick="document.getElementById('updateErrorModal').style.display='none'" class="btn" style="flex: 1; background: rgba(255,255,255,0.08); color: white;">Close</button>
+                    <button data-close class="btn" style="flex: 1; background: rgba(255,255,255,0.08); color: white;">Close</button>
                 </div>
             </div>
         </div>
-    </div>
+    </dialog>
 
-    <script>
+    <script nonce="{{NONCE}}">
+        const csrfToken = '{{CSRF_TOKEN}}';
+        const macVersion = document.getElementById('macVersion').textContent;
         const isProUnlocked = {{IS_PRO_UNLOCKED}};
         let currentFilter = 'all';
         let currentSort = 'default';
         let sortAsc = true;
         let scanData = [];
         let lastScanTimeStr = '';
-        let scanHistory = {{HISTORY_JSON}};
+        let scanHistory = [];
 
         const METHOD_SORT_ORDER = {
             'Homebrew': 1,
@@ -3288,6 +3365,7 @@ def get_html_content():
             return String(str ?? '')
                 .replace(/&/g, '&amp;')
                 .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;')
                 .replace(/</g, '&lt;')
                 .replace(/>/g, '&gt;');
         }
@@ -3316,13 +3394,16 @@ def get_html_content():
             ['name', 'status', 'method'].forEach(col => {
                 const el = document.getElementById('sortIcon-' + col);
                 if (!el) return;
+                const heading = el.closest('th');
                 if (currentSort === col) {
+                    heading.setAttribute('aria-sort', sortAsc ? 'ascending' : 'descending');
                     el.textContent = sortAsc ? '↑' : '↓';
                     el.style.opacity = '1';
                     el.style.color = 'var(--accent-blue)';
                 } else {
+                    heading.removeAttribute('aria-sort');
                     el.textContent = '↕';
-                    el.style.opacity = '0.45';
+                    el.style.opacity = '1';
                     el.style.color = '';
                 }
             });
@@ -3350,6 +3431,57 @@ def get_html_content():
                 `;
                 container.appendChild(item);
             });
+        }
+
+        function safeHomepage(value) {
+            if (typeof value !== 'string') return null;
+            if (/^macappstore:\\/\\/(?:showUpdatesPage|apps\\.apple\\.com\\/app\\/id[1-9][0-9]*)$/.test(value)) return value;
+            try {
+                const url = new URL(value);
+                if (['https:', 'http:'].includes(url.protocol) && !url.username && !url.password) return url.href;
+            } catch {}
+            return null;
+        }
+
+        function renderActions(tr, row, browser) {
+            const { name, installed, latest, source, install_method: method } = row;
+            const details = [name, installed, latest, source, method];
+            const isSelf = name.toLowerCase() === 'app mechanic';
+            const outdated = row.status === 'outdated';
+            const add = (label, action) => {
+                const button = document.createElement('button');
+                button.className = 'action-btn';
+                button.textContent = label;
+                button.setAttribute('aria-label', `${label} for ${name}`);
+                button.addEventListener('click', action);
+                tr.querySelector('.row-actions').append(button);
+            };
+            if (isSelf) {
+                add('ℹ️ How to Update', openSelfUpdateModal);
+            } else if (browser) {
+                add('🔄 How to Update', () => openBrowserUpdateModal(browser.id, name, installed, latest, row.status));
+            }
+            if (!isProUnlocked) {
+                add('🔒 Unlock Pro', () => document.getElementById('unlockModal').showModal());
+            } else {
+                if (row.type !== 'cli' && !isSelf && !browser) {
+                    add('🚀 Launch', () => launchApp(row.launch_name || name, outdated ? row.mas_id : null));
+                } else if (row.type === 'cli' && outdated && !isSelf) {
+                    add('⬆️ Update', () => updateCliApp(name, method));
+                }
+                if (outdated) {
+                    add('🚫 Ignore', () => ignoreRelease(name, latest));
+                    add('🚩 False Alarm', () => flagFalseAlarm(...details));
+                } else if (row.status === 'ignored') {
+                    add('↩️ Unignore', () => unignoreRelease(name));
+                } else if (row.status === 'false_alarm') {
+                    add('📣 Report', () => openFalseAlarmReportModal(...details));
+                    add('↩️ Unflag', () => unflagFalseAlarm(name));
+                }
+            }
+            const report = tr.querySelector('.report-error');
+            report.setAttribute('aria-label', `Report update error for ${name}`);
+            report.addEventListener('click', () => openUpdateErrorModal(...details, row.update_cmd));
         }
 
         function updateUI(data, scanTime, historyData) {
@@ -3451,66 +3583,8 @@ def get_html_content():
                     statusEmoji = '🟢';
                 }
                 
-                // Serialize arguments as JS strings, then escape the enclosing HTML attribute.
-                const arg = value => escapeHtmlAttr(JSON.stringify(String(value ?? '')));
-                const escName = arg(row.name);
-                const escLaunch = arg(row.launch_name || row.name);
-                const escInst = arg(row.installed);
-                const escLate = arg(row.latest);
-                const escSrc = arg(row.source);
-                const escMeth = arg(row.install_method);
-                const escCmd = arg(row.update_cmd);
-
-                let actionsHtml = `<div class="action-cell" style="justify-content: space-between; width: 100%;">`;
-                actionsHtml += `<div style="display: flex; gap: 0.35rem; align-items: center; flex-wrap: wrap; min-width: 0; flex: 1;">`;
-                const isSelfRow = (row.name || '').toLowerCase() === 'app mechanic';
                 const matchedBrowser = matchActiveBrowser(row);
-                if (isSelfRow) {
-                    actionsHtml += `<button class="action-btn" style="border-color: rgba(59, 130, 246, 0.45); color: #93c5fd;" onclick="openSelfUpdateModal()">ℹ️ How to Update</button>`;
-                } else if (matchedBrowser) {
-                    actionsHtml += `<button class="action-btn" style="border-color: rgba(59, 130, 246, 0.45); color: #93c5fd;" title="App Mechanic is open in this browser — view update steps" onclick="openBrowserUpdateModal('${matchedBrowser.id}', ${escName}, ${escInst}, ${escLate}, '${row.status}')">🔄 How to Update</button>`;
-                }
-                if (isProUnlocked) {
-                    if (row.type !== 'cli' && !isSelfRow && !matchedBrowser) {
-                        let masIdArg = (row.status === 'outdated' && row.mas_id) ? arg(row.mas_id) : `null`;
-                        actionsHtml += `<button class="action-btn" onclick="launchApp(${escLaunch}, ${masIdArg})">🚀 Launch</button>`;
-                    } else if (row.type === 'cli' && row.status === 'outdated' && !isSelfRow) {
-                        actionsHtml += `<button class="action-btn" style="border-color: var(--accent-blue); color: var(--accent-blue);" onclick="updateCliApp(${escName}, ${escMeth})">⬆️ Update</button>`;
-                    }
-                    if (row.status === 'outdated') {
-                        actionsHtml += `<button class="action-btn" onclick="ignoreRelease(${escName}, ${escLate})">🚫 Ignore</button>`;
-                        actionsHtml += `<button class="action-btn" style="border-color: rgba(168, 85, 247, 0.4); color: #c084fc;" title="Flag this update alert as inaccurate / false positive" onclick="flagFalseAlarm(${escName}, ${escInst}, ${escLate}, ${escSrc}, ${escMeth})">🚩 False Alarm</button>`;
-                    } else if (row.status === 'ignored') {
-                        actionsHtml += `<button class="action-btn" onclick="unignoreRelease(${escName})">↩️ Unignore</button>`;
-                    } else if (row.status === 'false_alarm') {
-                        actionsHtml += `<button class="action-btn" style="border-color: rgba(168, 85, 247, 0.4); color: #c084fc;" onclick="openFalseAlarmReportModal(${escName}, ${escInst}, ${escLate}, ${escSrc}, ${escMeth})">📣 Report</button>`;
-                        actionsHtml += `<button class="action-btn" onclick="unflagFalseAlarm(${escName})">↩️ Unflag</button>`;
-                    }
-                } else {
-                    actionsHtml += `<button class="action-btn" onclick="document.getElementById('unlockModal').style.display='flex'">🔒 Unlock Pro</button>`;
-                }
-                actionsHtml += `</div>`;
-                actionsHtml += `<div class="custom-tooltip-wrapper" style="flex-shrink: 0;">
-                    <button class="action-btn" style="padding: 0.3rem 0.45rem; border-color: rgba(244, 63, 94, 0.35); color: #fda4af; background: rgba(244, 63, 94, 0.08);" onclick="openUpdateErrorModal(${escName}, ${escInst}, ${escLate}, ${escSrc}, ${escMeth}, ${escCmd})">⚠️</button>
-                    <span class="tooltip-popup tooltip-right">Report / Log Update Error</span>
-                </div>`;
-                actionsHtml += `</div>`;
-                
-                let appNameHtml = escapeHtmlAttr(row.name);
-                if (row.homepage && /^(https?|macappstore):/i.test(row.homepage)) {
-                    appNameHtml = `<a href="${escapeHtmlAttr(row.homepage)}" target="_blank" style="color: inherit; text-decoration: none; border-bottom: 1px dotted rgba(255,255,255,0.4);">${appNameHtml}</a>`;
-                }
-                if (matchedBrowser) {
-                    appNameHtml += `<span class="active-browser-tag" title="App Mechanic is currently running in this browser">This Browser</span>`;
-                }
-
-                const versionTitle = escapeHtmlAttr(`${row.installed || ''} → ${row.latest || ''}`);
                 const latestClassStyle = row.status === 'outdated' ? 'color: var(--accent-red); font-weight: bold;' : '';
-                const versionsHtml = `<div class="version-cell" title="${versionTitle}">
-                    <span class="version-token">${escapeHtmlAttr(row.installed)}</span>
-                    <span class="version-latest-wrap"><span style="opacity: 0.5; flex-shrink: 0;">➔</span><span class="version-token" style="${latestClassStyle}">${escapeHtmlAttr(row.latest)}</span></span>
-                </div>`;
-
                 let installBg = 'rgba(16, 185, 129, 0.1)';
                 let installColor = 'var(--accent-green)';
                 let installBorder = 'rgba(16, 185, 129, 0.2)';
@@ -3541,31 +3615,67 @@ def get_html_content():
                     installBorder = 'rgba(139, 92, 246, 0.35)';
                 }
 
+                // Only fixed markup and presentation constants belong in this template.
                 const tr = document.createElement('tr');
                 tr.className = 'app-row';
-                tr.setAttribute('data-status', row.status);
+                tr.dataset.status = row.status;
                 tr.innerHTML = `
-                    <td>
-                        <div class="app-name-cell">
-                            <span style="flex-shrink: 0;">${statusEmoji}</span>
-                            <span class="app-name-text">${appNameHtml}</span>
+                    <td><div class="app-name-cell">
+                        <span aria-hidden="true">${statusEmoji}</span>
+                        <span class="app-name-text"></span>
+                    </div></td>
+                    <td><span class="status-badge">${statusLabel}</span></td>
+                    <td><div class="version-cell">
+                        <span class="version-token"></span>
+                        <span class="version-latest-wrap">➔ <span class="version-token" style="${latestClassStyle}"></span></span>
+                    </div></td>
+                    <td><div class="custom-tooltip-wrapper" style="max-width: 100%">
+                        <span class="source-tag" style="background: ${installBg}; color: ${installColor}; border: 1px solid ${installBorder}; min-width: 0;"></span>
+                        <button class="tooltip-icon" style="flex-shrink: 0;">?</button>
+                        <span class="tooltip-popup"></span>
+                    </div></td>
+                    <td><div class="action-cell">
+                        <div class="row-actions"></div>
+                        <div class="custom-tooltip-wrapper">
+                            <button class="action-btn report-error">⚠️</button>
+                            <span class="tooltip-popup tooltip-right">Report / Log Update Error</span>
                         </div>
-                    </td>
-                    <td>
-                        <span class="status-badge status-${row.status}">
-                            ${statusLabel}
-                        </span>
-                    </td>
-                    <td>${versionsHtml}</td>
-                    <td>
-                        <div class="custom-tooltip-wrapper" style="max-width: 100%; min-width: 0;">
-                            <span class="source-tag" style="background: ${installBg}; color: ${installColor}; border: 1px solid ${installBorder}; flex: 0 1 104px; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; text-align: center; display: inline-block; box-sizing: border-box;">${escapeHtmlAttr(row.install_method)}</span>
-                            <span class="tooltip-icon" style="flex-shrink: 0;" onclick="alert('Update Source: ' + ${escSrc})">?</span>
-                            <span class="tooltip-popup">${escapeHtmlAttr(row.source)}</span>
-                        </div>
-                    </td>
-                    <td>${actionsHtml}</td>
+                    </div></td>
                 `;
+                if (Object.hasOwn(STATUS_SORT_ORDER, row.status)) {
+                    tr.querySelector('.status-badge').classList.add('status-' + row.status);
+                }
+                const name = tr.querySelector('.app-name-text');
+                const url = safeHomepage(row.homepage);
+                if (url) {
+                    const link = document.createElement('a');
+                    link.href = url;
+                    link.rel = 'noopener noreferrer';
+                    link.target = '_blank';
+                    link.textContent = row.name;
+                    name.append(link);
+                } else {
+                    name.textContent = row.name;
+                }
+                if (matchedBrowser) {
+                    const tag = document.createElement('span');
+                    tag.className = 'active-browser-tag';
+                    tag.textContent = 'This Browser';
+                    name.append(tag);
+                }
+                const [installed, latest] = tr.querySelectorAll('.version-token');
+                installed.textContent = row.installed;
+                latest.textContent = row.latest;
+                tr.querySelector('.source-tag').textContent = row.install_method;
+                tr.querySelector('.tooltip-popup').textContent = row.source;
+                const source = tr.querySelector('.tooltip-icon');
+                source.setAttribute('aria-label', `Update source for ${row.name}`);
+                source.addEventListener('click', () => alert('Update source: ' + row.source));
+                tr.querySelectorAll('.custom-tooltip-wrapper').forEach(wrapper => {
+                    wrapper.addEventListener('mouseenter', () => wrapper.classList.remove('dismissed'));
+                    wrapper.addEventListener('focusin', () => wrapper.classList.remove('dismissed'));
+                });
+                renderActions(tr, row, matchedBrowser);
                 tbody.appendChild(tr);
             });
 
@@ -3575,14 +3685,21 @@ def get_html_content():
         function postAction(path, fields = {}) {
             return fetch(path, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                mode: 'same-origin',
+                redirect: 'error',
+                keepalive: path === '/api/tab_closed',
+                headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
                 body: JSON.stringify(fields)
             });
         }
 
         function activateLicense() {
             const key = document.getElementById('licenseKeyInput').value.trim();
-            if (!key) return;
+            if (!key) {
+                alert('Enter your Gumroad license key.');
+                document.getElementById('licenseKeyInput').focus();
+                return;
+            }
             const btn = document.getElementById('btnActivate');
             btn.textContent = 'Activating...';
             btn.disabled = true;
@@ -3590,15 +3707,15 @@ def get_html_content():
                 .then(res => res.json())
                 .then(res => {
                     if (res.status === 'success') {
-                        alert('App Mechanic Pro unlocked successfully! Enjoy.');
+                        alert(res.message || 'App Mechanic Pro unlocked successfully! Enjoy.');
                         window.location.reload();
                     } else {
-                        alert('Activation failed: ' + res.message);
+                        alert(res.message);
                         btn.textContent = 'Activate';
                         btn.disabled = false;
                     }
                 })
-                .catch(err => {
+                .catch(() => {
                     alert('Error communicating with server.');
                     btn.textContent = 'Activate';
                     btn.disabled = false;
@@ -3617,8 +3734,8 @@ def get_html_content():
                         alert('Failed to ignore: ' + res.message);
                     }
                 })
-                .catch(err => {
-                    console.error('Failed to ignore:', err);
+                .catch(() => {
+                    alert('Failed to ignore. Check that App Mechanic is running and reload the dashboard.');
                 });
         }
 
@@ -3632,8 +3749,8 @@ def get_html_content():
                         alert('Failed to unignore: ' + res.message);
                     }
                 })
-                .catch(err => {
-                    console.error('Failed to unignore:', err);
+                .catch(() => {
+                    alert('Failed to unignore. Check that App Mechanic is running and reload the dashboard.');
                 });
         }
 
@@ -3645,7 +3762,7 @@ def get_html_content():
                 `Reported Latest:  ${latestVer}`,
                 `Catalog Source:   ${source}`,
                 `Install Method:   ${method}`,
-                `macOS Version:    {{MAC_OS}}`,
+                `macOS Version:    ${macVersion}`,
                 `App Mechanic:     v{{APP_VERSION}}`
             ];
             const diagText = diagLines.join('\\n');
@@ -3662,7 +3779,7 @@ def get_html_content():
                 `| **Reported Latest Version** | ${latestVer} |`,
                 `| **Catalog Source** | ${source} |`,
                 `| **Install Method** | ${method} |`,
-                '| **macOS Version** | {{MAC_OS}} |',
+                `| **macOS Version** | ${macVersion} |`,
                 '| **App Mechanic Version** | v{{APP_VERSION}} |',
                 '',
                 '**Additional Context (optional):**',
@@ -3675,16 +3792,11 @@ def get_html_content():
             const emailBody = ['Hi Lieder Digital team,', '', `App Mechanic flagged an inaccurate update for ${appName}:`, '', diagText, '', 'Notes:'].join('\\n');
             document.getElementById('faEmailBtn').href = `mailto:appsupport@liederdigital.com?subject=${encodeURIComponent(emailSubject)}&body=${encodeURIComponent(emailBody)}`;
 
-            document.getElementById('falseAlarmModal').style.display = 'flex';
+            document.getElementById('falseAlarmModal').showModal();
         }
 
         function copyFalseAlarmDiag(btn) {
-            const text = document.getElementById('faDiagnosticBox').textContent;
-            navigator.clipboard.writeText(text).then(() => {
-                const orig = btn.textContent;
-                btn.textContent = '✓ Copied!';
-                setTimeout(() => { btn.textContent = orig; }, 1600);
-            });
+            copyText(btn, document.getElementById('faDiagnosticBox').textContent);
         }
 
         function flagFalseAlarm(appName, installedVer, latestVer, source, method) {
@@ -3700,8 +3812,8 @@ def get_html_content():
                         alert('Failed to flag false alarm: ' + res.message);
                     }
                 })
-                .catch(err => {
-                    console.error('Failed to flag false alarm:', err);
+                .catch(() => {
+                    alert('Failed to flag false alarm. Check that App Mechanic is running and reload the dashboard.');
                 });
         }
 
@@ -3714,7 +3826,7 @@ def get_html_content():
             const logBtn = document.getElementById('ueLogLocalBtn');
             if (logBtn) logBtn.textContent = '📝 Log Error Locally';
             refreshUpdateErrorLinks();
-            document.getElementById('updateErrorModal').style.display = 'flex';
+            document.getElementById('updateErrorModal').showModal();
         }
 
         function refreshUpdateErrorLinks() {
@@ -3730,7 +3842,7 @@ def get_html_content():
             if (c.updateCmd) {
                 diagLines.push(`Update Command:   ${c.updateCmd}`);
             }
-            diagLines.push(`macOS Version:    {{MAC_OS}}`);
+            diagLines.push(`macOS Version:    ${macVersion}`);
             diagLines.push(`App Mechanic:     v{{APP_VERSION}}`);
             if (notes) {
                 diagLines.push('');
@@ -3752,7 +3864,7 @@ def get_html_content():
                 `| **Catalog Source** | ${c.source} |`,
                 `| **Install Method** | ${c.method} |`,
                 c.updateCmd ? `| **Update Command** | \\`${c.updateCmd}\\` |` : null,
-                '| **macOS Version** | {{MAC_OS}} |',
+                `| **macOS Version** | ${macVersion} |`,
                 '| **App Mechanic Version** | v{{APP_VERSION}} |',
                 '',
                 '**Error Output / Details:**',
@@ -3769,12 +3881,7 @@ def get_html_content():
         }
 
         function copyUpdateErrorDiag(btn) {
-            const text = document.getElementById('ueDiagnosticBox').textContent;
-            navigator.clipboard.writeText(text).then(() => {
-                const orig = btn.textContent;
-                btn.textContent = '✓ Copied!';
-                setTimeout(() => { btn.textContent = orig; }, 1600);
-            });
+            copyText(btn, document.getElementById('ueDiagnosticBox').textContent);
         }
 
         function saveUpdateErrorLocal(btn) {
@@ -3792,8 +3899,8 @@ def get_html_content():
                         alert('Failed to log error: ' + res.message);
                     }
                 })
-                .catch(err => {
-                    console.error('Failed to log error:', err);
+                .catch(() => {
+                    alert('Failed to log error. Check that App Mechanic is running and reload the dashboard.');
                 });
         }
 
@@ -3807,8 +3914,8 @@ def get_html_content():
                         alert('Failed to unflag: ' + res.message);
                     }
                 })
-                .catch(err => {
-                    console.error('Failed to unflag:', err);
+                .catch(() => {
+                    alert('Failed to unflag. Check that App Mechanic is running and reload the dashboard.');
                 });
         }
 
@@ -3844,32 +3951,41 @@ def get_html_content():
 
         function triggerRefresh() {
             const btn = document.getElementById('btnRefresh');
+            const restoreFocus = document.activeElement === btn;
             btn.classList.add('loading');
             btn.disabled = true;
 
+            const status = document.getElementById('scanStatus');
+            status.textContent = 'Scanning applications…';
             postAction('/api/scan')
                 .then(async res => {
                     if (res.status === 429) {
                         const data = await res.json();
                         alert(data.message);
-                        document.getElementById('unlockModal').style.display = 'flex';
+                        document.getElementById('unlockModal').showModal();
+                        status.textContent = data.message;
                         throw new Error('Limit reached');
                     }
-                    if (!res.ok) throw new Error('Scan failed');
+                    if (!res.ok) {
+                        const error = await res.json();
+                        throw new Error(error.message || 'Scan failed');
+                    }
                     return res.json();
                 })
                 .then(res => {
                     updateUI(res.data, res.scan_time, res.history);
+                    status.textContent = 'Scan complete.';
                 })
                 .catch(err => {
                     if (err.message !== 'Limit reached') {
                         console.error('Scan failed:', err);
-                        alert('Scan failed. Please check the terminal output.');
+                        status.textContent = 'Scan failed. ' + err.message;
                     }
                 })
                 .finally(() => {
                     btn.classList.remove('loading');
                     btn.disabled = false;
+                    if (restoreFocus && document.activeElement === document.body) btn.focus();
                 });
         }
 
@@ -3880,15 +3996,11 @@ def get_html_content():
         function filterApps(filterType) {
             currentFilter = filterType;
             
-            document.querySelectorAll('.filter-buttons .btn').forEach(btn => {
-                btn.classList.remove('active');
+            document.querySelectorAll('[data-filter]').forEach(btn => {
+                const pressed = btn.dataset.filter === filterType;
+                btn.classList.toggle('active', pressed);
+                btn.setAttribute('aria-pressed', String(pressed));
             });
-            if (filterType === 'all') document.getElementById('btnAll').classList.add('active');
-            if (filterType === 'outdated') document.getElementById('btnOutdated').classList.add('active');
-            if (filterType === 'up_to_date') document.getElementById('btnUpToDate').classList.add('active');
-            if (filterType === 'unchecked' && document.getElementById('btnUnchecked')) document.getElementById('btnUnchecked').classList.add('active');
-            if (filterType === 'ignored') document.getElementById('btnIgnored').classList.add('active');
-            if (filterType === 'false_alarm' && document.getElementById('btnFalseAlarm')) document.getElementById('btnFalseAlarm').classList.add('active');
 
             filterRows();
         }
@@ -3897,6 +4009,7 @@ def get_html_content():
             const searchQuery = searchInput.value.toLowerCase().trim();
             const rows = document.querySelectorAll('.app-row');
 
+            let visible = 0;
             rows.forEach(row => {
                 const appName = row.querySelector('.app-name-cell').textContent.toLowerCase();
                 const appStatus = row.getAttribute('data-status');
@@ -3905,19 +4018,18 @@ def get_html_content():
                 const matchesFilter = (currentFilter === 'all') || (appStatus === currentFilter) || (currentFilter === 'up_to_date' && appStatus === 'false_alarm');
 
                 if (matchesSearch && matchesFilter) {
+                    visible++;
                     row.style.display = '';
                 } else {
                     row.style.display = 'none';
                 }
             });
 
-            const tableWrap = document.querySelector('.table-responsive');
-            if (tableWrap) tableWrap.scrollLeft = 0;
+            document.getElementById('resultCount').textContent = `Showing ${visible} of ${rows.length} applications`;
         }
 
         function openSelfUpdateModal() {
-            const modal = document.getElementById('selfUpdateModal');
-            if (modal) modal.style.display = 'flex';
+            document.getElementById('selfUpdateModal').showModal();
         }
 
         let currentBrowserUpdateUrl = '';
@@ -3979,38 +4091,22 @@ def get_html_content():
                 </div>
             `).join('');
 
-            document.getElementById('browserUpdateModal').style.display = 'flex';
+            document.getElementById('browserUpdateModal').showModal();
         }
 
         function copyBrowserUpdateUrl(btn) {
-            if (!currentBrowserUpdateUrl) return;
-            const markCopied = () => {
-                btn.textContent = '✓ Copied!';
-                setTimeout(() => { btn.textContent = '📋 Copy URL'; }, 2000);
-            };
-            if (navigator.clipboard && navigator.clipboard.writeText) {
-                navigator.clipboard.writeText(currentBrowserUpdateUrl).then(markCopied).catch(() => {
-                    fallbackCopyText(currentBrowserUpdateUrl, markCopied);
-                });
-            } else {
-                fallbackCopyText(currentBrowserUpdateUrl, markCopied);
-            }
+            if (currentBrowserUpdateUrl) copyText(btn, currentBrowserUpdateUrl);
         }
 
-        function fallbackCopyText(text, onSuccess) {
-            const ta = document.createElement('textarea');
-            ta.value = text;
-            ta.style.position = 'fixed';
-            ta.style.opacity = '0';
-            document.body.appendChild(ta);
-            ta.select();
+        async function copyText(btn, text) {
             try {
-                document.execCommand('copy');
-                if (onSuccess) onSuccess();
-            } catch (e) {
-                prompt('Copy this URL into a new tab:', text);
+                await navigator.clipboard.writeText(text);
+                const label = btn.textContent;
+                btn.textContent = '✓ Copied!';
+                setTimeout(() => { btn.textContent = label; }, 1600);
+            } catch {
+                prompt('Clipboard unavailable. Copy this text manually.', text);
             }
-            document.body.removeChild(ta);
         }
 
         function openMacSoftwareUpdate(btn) {
@@ -4026,21 +4122,42 @@ def get_html_content():
                 .finally(() => { if (btn) btn.disabled = false; });
         }
 
-        document.addEventListener('keydown', (e) => {
+        document.querySelectorAll('[data-about]').forEach(btn => btn.addEventListener('click', e => {
+            e.preventDefault();
+            openSelfUpdateModal();
+        }));
+        document.querySelectorAll('[data-quit]').forEach(btn => btn.addEventListener('click', quitServer));
+        document.querySelectorAll('[data-close]').forEach(btn => btn.addEventListener('click', () => btn.closest('dialog').close()));
+        document.querySelectorAll('[data-sort]').forEach(btn => btn.addEventListener('click', () => toggleHeaderSort(btn.dataset.sort)));
+        document.querySelectorAll('[data-filter]').forEach(btn => btn.addEventListener('click', () => filterApps(btn.dataset.filter)));
+        document.getElementById('sortSelect').addEventListener('change', e => changeSortMode(e.target.value));
+        document.getElementById('ueErrorNotes').addEventListener('input', refreshUpdateErrorLinks);
+        document.getElementById('btnRefresh').addEventListener('click', triggerRefresh);
+        document.getElementById('btnActivate').addEventListener('click', activateLicense);
+        document.getElementById('browserUpdateModal').addEventListener('click', e => {
+            if (e.target === e.currentTarget) e.target.close();
+        });
+        for (const [id, action] of Object.entries({
+            browserModalCopyBtn: copyBrowserUpdateUrl, browserModalSafariBtn: openMacSoftwareUpdate,
+            copyFalseAlarmDiagBtn: copyFalseAlarmDiag, copyUpdateErrorDiagBtn: copyUpdateErrorDiag,
+            ueLogLocalBtn: saveUpdateErrorLocal
+        })) {
+            const btn = document.getElementById(id);
+            btn.addEventListener('click', () => action(btn));
+        }
+        document.addEventListener('keydown', e => {
             if (e.key === 'Escape') {
-                ['browserUpdateModal', 'selfUpdateModal', 'unlockModal', 'falseAlarmModal', 'updateErrorModal'].forEach(id => {
-                    const el = document.getElementById(id);
-                    if (el && el.style.display === 'flex') el.style.display = 'none';
-                });
+                document.querySelectorAll('.custom-tooltip-wrapper:is(:hover, :focus-within)').forEach(el => el.classList.add('dismissed'));
             }
         });
 
         function quitServer() {
             if (confirm("Are you sure you want to quit the App Mechanic server?")) {
-                postAction('/api/quit').then(() => {
+                postAction('/api/quit').then(res => {
+                    if (!res.ok) throw new Error('Quit rejected');
                     document.body.innerHTML = '<div style="display:flex; flex-direction:column; height:100vh; align-items:center; justify-content:center; text-align:center;"><h2>App Mechanic Server Stopped.</h2><p style="color: var(--text-secondary); margin-top: 1rem;">You can safely close this tab or window.</p></div>';
                 }).catch(err => {
-                    console.error('Failed to quit:', err);
+                    alert('Failed to quit. Check that App Mechanic is running and reload the dashboard.');
                 });
             }
         }
@@ -4048,7 +4165,7 @@ def get_html_content():
         // Keep the background server alive while this tab is open, and let it shut down
         // cleanly if all browser tabs are closed (with a grace period for page refreshes).
         function sendHeartbeat() {
-            fetch('/api/heartbeat', { method: 'GET', cache: 'no-store' }).catch(() => {});
+            postAction('/api/heartbeat').catch(() => {});
         }
         sendHeartbeat();
         setInterval(sendHeartbeat, 10000);
@@ -4056,20 +4173,21 @@ def get_html_content():
             if (!document.hidden) sendHeartbeat();
         });
         window.addEventListener('pagehide', () => {
-            if (navigator.sendBeacon) {
-                navigator.sendBeacon('/api/tab_closed');
-            }
+            postAction('/api/tab_closed').catch(() => {});
         });
 
         // Initial load of cached data (polls while initial background startup scan is running)
-        function loadInitialData() {
+        function loadInitialData(attempt = 0) {
+            const status = document.getElementById('scanStatus');
+            const btn = document.getElementById('btnRefresh');
             fetch('/api/data')
-                .then(res => res.json())
                 .then(res => {
-                    const scanModal = document.getElementById('initialScanModal');
-                    const btn = document.getElementById('btnRefresh');
+                    if (!res.ok) throw new Error('Dashboard data unavailable');
+                    return res.json();
+                })
+                .then(res => {
                     if (res.scanning && (!res.data || res.data.length === 0)) {
-                        if (scanModal) scanModal.style.display = 'flex';
+                        status.textContent = 'Scanning your Mac. Results will appear automatically.';
                         if (btn) {
                             btn.classList.add('loading');
                             btn.disabled = true;
@@ -4077,18 +4195,23 @@ def get_html_content():
                         document.getElementById('lblScanTime').textContent = 'Scanning now...';
                         setTimeout(loadInitialData, 1000);
                     } else {
-                        if (scanModal) scanModal.style.display = 'none';
+                        status.textContent = '';
                         if (btn) {
                             btn.classList.remove('loading');
                             btn.disabled = false;
                         }
                         updateUI(res.data, res.scan_time, res.history);
-                        if (res.limit_reached) document.getElementById('unlockModal').style.display = 'flex';
-                        if (res.scan_failed) alert('Scan failed. Check access to Applications and local storage.');
+                        if (res.limit_reached) document.getElementById('unlockModal').showModal();
+                        if (!res.scan_time) document.getElementById('lblScanTime').textContent = 'No scan yet';
+                        if (res.scan_failed) status.textContent = 'Scan failed. Check access to Applications and local storage, then try Scan Now.';
                     }
                 })
                 .catch(() => {
-                    setTimeout(loadInitialData, 1500);
+                    if (attempt < 2) return setTimeout(() => loadInitialData(attempt + 1), 1500);
+                    btn.classList.remove('loading');
+                    btn.disabled = false;
+                    document.getElementById('lblScanTime').textContent = 'Unavailable';
+                    status.textContent = 'Could not load results. Check that App Mechanic is running and reload this page.';
                 });
         }
         loadInitialData();
@@ -4114,10 +4237,11 @@ def get_html_content():
                     }
 
                     // Prefer direct Signed.zip asset link when available, falling back to release page
-                    let downloadUrl = data.html_url || 'https://github.com/liederdigital/app-mechanic/releases/latest';
+                    let downloadUrl = 'https://github.com/liederdigital/app-mechanic/releases/latest';
                     if (Array.isArray(data.assets)) {
                         const zipAsset = data.assets.find(a => a.name && a.name.endsWith('.zip') && a.browser_download_url);
-                        if (zipAsset) downloadUrl = zipAsset.browser_download_url;
+                        const url = safeHomepage(zipAsset?.browser_download_url);
+                        if (url?.startsWith('https://github.com/liederdigital/app-mechanic/releases/download/')) downloadUrl = url;
                     }
                     const dlBtn = document.getElementById('selfUpdateDownloadBtn');
                     if (dlBtn) {
@@ -4153,13 +4277,13 @@ def get_html_content():
     template = template.replace("{{IGNORED}}", str(ignored))
     template = template.replace("{{UP_TO_DATE}}", str(up_to_date))
     template = template.replace("{{TOTAL}}", str(total))
-    template = template.replace("{{TIME_STR}}", str(last_scan_time))
     template = template.replace("{{STROKE_OFFSET}}", str(stroke_offset))
-    template = template.replace("{{HISTORY_JSON}}", json.dumps(load_history()).replace("<", "\\u003c"))
-    template = template.replace("{{MAC_OS}}", mac_os_version)
-    template = template.replace("{{MAC_OS_UPDATE_BADGE}}", mac_os_update_badge)
+    template = template.replace("{{NONCE}}", nonce)
+    template = template.replace("{{CSRF_TOKEN}}", csrf_token)
     template = template.replace("{{APP_VERSION}}", APP_VERSION)
     template = template.replace("{{IS_PRO_UNLOCKED}}", "true" if is_pro_unlocked() else "false")
+    template = template.replace("{{MAC_OS}}", html.escape(mac_os_version))
+    template = template.replace("{{MAC_OS_UPDATE_BADGE}}", mac_os_update_badge)
     return template
 
 def cli_update_command(name, method):
@@ -4169,17 +4293,19 @@ def cli_update_command(name, method):
                 and item["name"] == name and item["install_method"] == method), None)
     if not row:
         return None
-    if method in {"AI CLI", "Homebrew CLI"} and row.get("update_cmd"):
-        return row["update_cmd"]
-    if not re.fullmatch(r"(?:@[\w.-]+/)?[a-zA-Z0-9][\w.+@-]*", name):
-        return None
+    if method == "AI CLI":
+        cmd = ai_update_commands().get(name)
+        return cmd if cmd == row.get("update_cmd") else None
+    if method == "Homebrew CLI" and BREW_FORMULA.fullmatch(name):
+        if row.get("update_cmd"):
+            return "brew install bash" if name == "bash" and row["update_cmd"] == "brew install bash" else None
+        return shlex.join(["brew", "upgrade", name])
     if method == "NPM":
         return build_npm_update_cmd(name)
-    return {
-        "Pipx": f"pipx upgrade {name}",
-        "uv": f"uv tool upgrade {name}",
-        "Homebrew CLI": f"brew upgrade {name}",
-    }.get(method)
+    if method in ("Pipx", "uv") and PYTHON_PACKAGE.fullmatch(name):
+        args = ["pipx", "upgrade"] if method == "Pipx" else ["uv", "tool", "upgrade"]
+        return shlex.join([*args, name])
+    return None
 
 
 def launch_target(name, mas_id):
@@ -4189,14 +4315,16 @@ def launch_target(name, mas_id):
         if mas_id:
             if mas_id != row.get("mas_id") or not re.fullmatch(r"[1-9][0-9]*", mas_id):
                 return None
-            return ["open", f"macappstore://apps.apple.com/app/id{mas_id}"]
-        if not name or "/" in name or name in {".", ".."}:
+            return ["/usr/bin/open", f"macappstore://apps.apple.com/app/id{mas_id}"]
+        if not name or not name.isprintable() or name.startswith("-") or "/" in name or name in {".", ".."}:
             return None
-        for folder in (APPLICATIONS_DIR, os.path.join(APPLICATIONS_DIR, name)):
-            path = os.path.join(folder, f"{name}.app")
-            if os.path.exists(path):
-                return ["open", "-a", path]
-        return ["open", "-a", name]
+        folder = row.get("launch_folder", ".")
+        if "/" in folder or folder == "..":
+            return None
+        # Never fall back to a name-based LaunchServices lookup for a missing bundle.
+        path = os.path.normpath(os.path.join(APPLICATIONS_DIR, folder, f"{name}.app"))
+        if os.path.isdir(path) and os.path.realpath(path).startswith(os.path.realpath(APPLICATIONS_DIR) + os.sep):
+            return ["/usr/bin/open", "-a", path]
     return None
 
 
@@ -4255,39 +4383,69 @@ def save_dashboard_action(path, params):
     write_local_json(filename, entries)
 
 
+def run_dashboard_command(args):
+    """Wait for open/osascript to accept the request, not for the app or update to exit."""
+    subprocess.run(args, env=clean_subprocess_env(), timeout=30, check=True,
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 class DashboardHTTPRequestHandler(BaseHTTPRequestHandler):
+    timeout = 10
+
     def log_message(self, format, *args):
         return
 
     def send_json(self, code, **data):
+        body = json.dumps(data).encode()
         self.send_response(code)
+        self.send_header("Content-Length", str(len(body)))
         self.send_header("Content-Type", "application/json")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(json.dumps(data).encode())
+        self.wfile.write(body)
 
     def error_json(self, code, message):
         self.send_json(code, status="error", message=message)
 
-    def local_request(self):
-        host = self.headers.get("Host")
-        port = self.server.server_address[1]
-        return (host in {f"localhost:{port}", f"127.0.0.1:{port}"}
-                and self.headers.get("Origin") in (None, f"http://{host}"))
+    def local_request(self, *, mutation=False):
+        host = f"{DASHBOARD_HOST}:{self.server.server_address[1]}"
+        if self.headers.get_all("Host") != [host]:
+            return False
+        origins = self.headers.get_all("Origin", [])
+        if (mutation or origins) and origins != [f"http://{host}"]:
+            return False
+        if not mutation:
+            return True
+        tokens = self.headers.get_all("X-CSRF-Token", [])
+        return (len(tokens) == 1 and tokens[0].isascii()
+                and secrets.compare_digest(tokens[0], self.server.csrf_token))
 
     def do_GET(self):
         if not self.local_request():
             return self.error_json(403, "Local dashboard requests only.")
-        mark_client_activity()
+        # The single-instance probe and data reads never change watchdog state.
         if self.path == "/api/heartbeat":
             self.send_json(200, status="ok")
         elif self.path == "/":
+            nonce = secrets.token_hex(16)
+            page = get_html_content(self.server.csrf_token, nonce).encode()
             self.send_response(200)
+            self.send_header("Content-Length", str(len(page)))
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Frame-Options", "DENY")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "same-origin")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("Content-Security-Policy", (
+                f"default-src 'none'; script-src 'nonce-{nonce}'; "
+                "style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; "
+                "connect-src 'self' https://api.github.com; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+            ))
             self.end_headers()
-            self.wfile.write(get_html_content().encode())
+            self.wfile.write(page)
         elif self.path == "/api/data":
             self.send_json(200, data=cached_scan_data, scan_time=last_scan_time, history=load_history(),
                            scanning=is_scanning, limit_reached=scan_limit_reached, scan_failed=scan_failed)
@@ -4295,28 +4453,40 @@ class DashboardHTTPRequestHandler(BaseHTTPRequestHandler):
             self.error_json(404, "Unknown endpoint.")
 
     def do_POST(self):
-        if not self.local_request():
-            return self.error_json(403, "Local dashboard requests only.")
+        if not self.local_request(mutation=True):
+            return self.error_json(403, "Invalid dashboard request. Reload the dashboard and try again.")
+        if (len(self.headers.get_all("Content-Type", [])) != 1
+                or self.headers.get_content_type() != "application/json"):
+            return self.error_json(415, "Expected JSON.")
+        lengths = self.headers.get_all("Content-Length", [])
+        if ("Transfer-Encoding" in self.headers or len(lengths) != 1
+                or not re.fullmatch(r"[0-9]{1,5}", lengths[0]) or not 0 < int(lengths[0]) <= 65536):
+            return self.error_json(400, "Invalid request size.")
+        try:
+            length = int(lengths[0])
+            body = self.rfile.read(length)
+            if len(body) != length:
+                return self.error_json(400, "Incomplete request.")
+            params = json.loads(body.decode("utf-8"))
+            if not isinstance(params, dict) or not all(isinstance(v, str) and "\x00" not in v for v in params.values()):
+                return self.error_json(400, "Expected string fields.")
+            for value in params.values():
+                value.encode("utf-8")  # Reject unpaired surrogates before passing strings to macOS.
+        except TimeoutError:
+            return self.error_json(408, "Request timed out.")
+        except (ValueError, RecursionError):
+            return self.error_json(400, "Invalid JSON.")
         if self.path == "/api/tab_closed":
             mark_tab_closed()
             return self.send_json(200, status="ok")
         mark_client_activity()
         if self.path == "/api/heartbeat":
             return self.send_json(200, status="ok")
-        if self.headers.get_content_type() != "application/json":
-            return self.error_json(415, "Expected JSON.")
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 65536:
-                return self.error_json(400, "Invalid request size.")
-            params = json.loads(self.rfile.read(length))
-            if not isinstance(params, dict) or not all(isinstance(v, str) for v in params.values()):
-                return self.error_json(400, "Expected string fields.")
-        except (ValueError, RecursionError):
-            return self.error_json(400, "Invalid JSON.")
         try:
             self.handle_action(params)
-        except OSError:
+        except subprocess.TimeoutExpired:
+            self.error_json(504, "macOS did not respond in time. Check the application before retrying.")
+        except (OSError, subprocess.SubprocessError):
             self.error_json(500, "Could not perform the local action. Check permissions and try again.")
 
     def handle_action(self, params):
@@ -4328,7 +4498,7 @@ class DashboardHTTPRequestHandler(BaseHTTPRequestHandler):
             if data is None and scan_limit_reached:
                 return self.error_json(429, "You have used all 5 free scans. Upgrade to Pro to continue.")
             if data is None:
-                return self.error_json(500, "Could not complete the scan.")
+                return self.error_json(500, "Check access to Applications and local storage, then try Scan Now.")
             return self.send_json(200, data=data, scan_time=last_scan_time, history=load_history())
         if self.path == "/api/activate":
             key = params.get("key", "").strip()
@@ -4336,15 +4506,16 @@ class DashboardHTTPRequestHandler(BaseHTTPRequestHandler):
                 return self.error_json(400, "No key provided.")
             try:
                 valid = verify_purchase(key)
-            except (OSError, ValueError, http.client.HTTPException):
+            except (OSError, ValueError, RecursionError, http.client.HTTPException):
                 return self.error_json(502, "Unable to verify the license. Please try again later.")
             if not valid:
                 return self.error_json(400, "Invalid or refunded license key.")
             write_local_json(LICENSE_FILE, {"valid": True, "key": key})
-            run_scan()
+            if run_scan() is None:
+                return self.send_json(200, status="success", message="License saved, but the scan failed. Try Scan Now.")
             return self.send_json(200, status="success")
         if self.path == "/api/open_software_update":
-            subprocess.Popen(["open", "x-apple.systempreferences:com.apple.Software-Update-Settings.extension"])
+            run_dashboard_command(["/usr/bin/open", "x-apple.systempreferences:com.apple.Software-Update-Settings.extension"])
             return self.send_json(200, status="success")
 
         if self.path not in {"/api/launch", "/api/update_cli", "/api/log_error", "/api/ignore",
@@ -4358,8 +4529,8 @@ class DashboardHTTPRequestHandler(BaseHTTPRequestHandler):
         if self.path == "/api/launch":
             target = launch_target(name, params.get("mas_id"))
             if not target:
-                return self.error_json(400, "Choose an application from the current scan.")
-            subprocess.Popen(target, env=clean_subprocess_env())
+                return self.error_json(400, "Application unavailable. Run a new scan and try again.")
+            run_dashboard_command(target)
         elif self.path == "/api/update_cli":
             cmd = cli_update_command(name, params.get("method"))
             if not cmd or "cmd" in params:
@@ -4372,7 +4543,7 @@ class DashboardHTTPRequestHandler(BaseHTTPRequestHandler):
                     do script (item 1 of argv)
                 end tell
             end run"""
-            subprocess.Popen(["osascript", "-e", script, cmd], env=clean_subprocess_env())
+            run_dashboard_command(["/usr/bin/osascript", "-e", script, cmd])
         else:
             with state_lock:
                 save_dashboard_action(self.path, params)
@@ -4382,6 +4553,13 @@ class DashboardHTTPRequestHandler(BaseHTTPRequestHandler):
 class ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
     daemon_threads = True
+
+    def __init__(self, server_address, handler):
+        if server_address[0] != DASHBOARD_HOST:
+            raise ValueError("The dashboard must bind to IPv4 loopback.")
+        self.csrf_token = secrets.token_hex(32)
+        super().__init__(server_address, handler)
+
 
 # Lifecycle & Heartbeat state
 client_ever_connected = False
@@ -4410,7 +4588,7 @@ def mark_tab_closed():
 def open_dashboard(port=None):
     target_port = port or _app_port
     mark_client_activity()
-    subprocess.Popen(['open', f'http://localhost:{target_port}'])
+    subprocess.Popen(["/usr/bin/open", f"http://{DASHBOARD_HOST}:{target_port}"], env=clean_subprocess_env())
 
 def request_shutdown(reason=""):
     if _shutdown_requested.is_set():
@@ -4545,7 +4723,7 @@ def start_server(port=8000):
     handler = DashboardHTTPRequestHandler
 
     try:
-        httpd = ThreadedTCPServer(("127.0.0.1", port), handler)
+        httpd = ThreadedTCPServer((DASHBOARD_HOST, port), handler)
     except OSError as e:
         if e.errno != errno.EADDRINUSE:
             raise
@@ -4560,7 +4738,7 @@ def start_server(port=8000):
     _active_httpd = httpd
     print("==========================================")
     print(f"  Dashboard Server Running on port {port}")
-    print(f"  Access UI at http://localhost:{port}")
+    print(f"  Access UI at http://{DASHBOARD_HOST}:{port}")
     print("  Press Ctrl+C in this Terminal to exit.")
     print("==========================================")
 
@@ -4600,7 +4778,7 @@ def start_server(port=8000):
 
 def dashboard_running(port):
     """Only reopen a listener that responds to our dashboard heartbeat."""
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    connection = http.client.HTTPConnection(DASHBOARD_HOST, port, timeout=2)
     try:
         connection.request("GET", "/api/heartbeat")
         response = connection.getresponse()

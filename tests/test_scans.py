@@ -85,3 +85,43 @@ def test_catalog_outage_does_not_count_unknown_apps_as_healthy(tmp_path, monkeyp
 def test_failed_feed_is_not_reported_as_current(monkeypatch, feed):
     monkeypatch.setattr(app.urllib.request, "urlopen", Mock(side_effect=TimeoutError()))
     assert app.check_sparkle_appcast_update(feed, "1.0") == "Unknown"
+
+
+def test_nested_bundle_with_punctuation_is_one_argument(tmp_path, monkeypatch, dashboard):
+    name = """A&B's "Sample" <test>"""
+    bundle = tmp_path / "Applications" / "Vendor" / f"{name}.app"
+    contents = bundle / "Contents"
+    contents.mkdir(parents=True)
+    (contents / "Info.plist").write_bytes(plistlib.dumps({
+        "CFBundleIdentifier": "org.example.sample",
+        "CFBundleShortVersionString": "1.0 <beta>",
+    }))
+    broken = tmp_path / "Applications" / "Broken.app" / "Contents"
+    broken.mkdir(parents=True)
+    (broken / "Info.plist").write_bytes(b"bad plist")
+    monkeypatch.setattr(app, "fetch_brew_casks", lambda: [])
+    monkeypatch.setattr(app, "get_installed_casks", set)
+    monkeypatch.setattr(app, "get_mas_installed", dict)
+    monkeypatch.setattr(app, "get_mas_outdated", dict)
+    sample, unreadable = app.run_scan()
+    assert sample["name"] == name and sample["installed"] == "1.0 <beta>"
+    assert unreadable["status"] == "unchecked"
+    assert dashboard("/api/data", method="GET")[1]["data"][0] == sample
+    monkeypatch.setattr(app, "is_pro_unlocked", lambda: True)
+    run = Mock()
+    monkeypatch.setattr(app.subprocess, "run", run)
+    assert dashboard("/api/launch", {"app": name})[0] == 200
+    run.assert_called_once()
+    assert run.call_args.args[0] == ["/usr/bin/open", "-a", str(bundle)]
+    assert run.call_args.kwargs["check"] and not run.call_args.kwargs.get("shell")
+
+
+def test_malformed_scan_keeps_previous_results_and_allowance(monkeypatch, dashboard):
+    app.cached_scan_data.append({"name": "Last successful scan"})
+    monkeypatch.setattr(app, "_run_scan_impl", Mock(side_effect=ValueError("private detail")))
+    status, error = dashboard("/api/scan")
+    assert status == 500 and "private detail" not in str(error)
+    data = dashboard("/api/data", method="GET")[1]
+    assert data["scan_failed"] and not data["scanning"]
+    assert data["data"] == [{"name": "Last successful scan"}]
+    assert app.free_scan_count() == 0
